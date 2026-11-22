@@ -1,0 +1,10 @@
+#pragma once
+#include <windows.h>
+#include <functional>
+
+namespace ui {
+INT_PTR ShowDialog(HINSTANCE instance, LPCWSTR resource, HWND owner, DLGPROC procedure, LPARAM data);
+void EmbedPage(HWND host, const RECT& area, const std::function<void()>& open);
+void RefreshTheme(HWND host);
+void LayoutPage(HWND host, int left, int top);
+}

@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <?ifndef AppName ?>
+    <?define AppName = "DeskFences" ?>
+  <?endif ?>
+  <?ifndef UpgradeCode ?>
+    <?define UpgradeCode = "5F415EC1-61C7-4C30-AB71-0E5F53B07959" ?>
+  <?endif ?>
+  <?ifndef BinaryComponentGuid ?>
+    <?define BinaryComponentGuid = "2EF7B3FF-01EC-48A2-AC8E-42F1B507C255" ?>
+  <?endif ?>
+
+  <Package Name="$(AppName)" Manufacturer="DeskFences" Language="2052"
+           Version="$(ReleaseVersion)" UpgradeCode="$(UpgradeCode)" Scope="perUser">
+    <MajorUpgrade Schedule="afterInstallExecute" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="已安装更新版本的 [ProductName]。" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="INSTALLFOLDER" Secure="yes" />
+    <Property Id="PREVIOUSINSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="FindDeskFencesInstallLocation" Root="HKCU" Type="raw"
+                      Key="Software\$(AppName)\Installer" Name="InstallLocation" />
+    </Property>
+    <SetProperty Id="INSTALLFOLDER" Value="[PREVIOUSINSTALLFOLDER]" After="AppSearch" Sequence="both"
+                 Condition="PREVIOUSINSTALLFOLDER" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="UserPrograms" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="$(AppName)">
+          <Component Id="DeskFencesApplication" Guid="$(BinaryComponentGuid)">
+            <File Id="DeskFencesExe" Name="DeskFences.exe" Source="$(AppBinary)">
+              <Shortcut Id="StartDeskFences" Directory="ProgramMenuFolder" Name="$(AppName)"
+                        WorkingDirectory="INSTALLFOLDER" />
+            </File>
+            <RegistryValue Root="HKCU" Key="Software\$(AppName)\Installer" Name="InstallLocation"
+                           Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+            <RemoveFolder Id="RemoveAppFolder" On="uninstall" />
+            <RemoveFolder Id="RemoveEmptyProgramsFolder" Directory="UserPrograms" On="uninstall" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="DeskFences" Title="DeskFences" Level="1">
+      <ComponentRef Id="DeskFencesApplication" />
+    </Feature>
+
+    <UI Id="DeskFencesSetupUI">
+      <TextStyle Id="DeskFencesFont" FaceName="Microsoft YaHei UI" Size="9" />
+      <Property Id="DefaultUIFont" Value="DeskFencesFont" />
+      <DialogRef Id="BrowseDlg" />
+      <Dialog Id="DeskFencesLocation" Width="364" Height="140" Title="安装 [ProductName]">
+        <Control Id="Heading" Type="Text" X="16" Y="14" Width="332" Height="17" Text="选择 DeskFences 的安装位置" />
+        <Control Id="Folder" Type="PathEdit" Property="INSTALLFOLDER" X="16" Y="41" Width="258" Height="17" />
+        <Control Id="Browse" Type="PushButton" X="282" Y="40" Width="66" Height="19" Text="浏览…">
+          <Publish Property="_BrowseProperty" Value="INSTALLFOLDER" Order="1" />
+          <Publish Event="SpawnDialog" Value="BrowseDlg" Order="2" />
+        </Control>
+        <Control Id="Install" Type="PushButton" X="206" Y="103" Width="67" Height="19" Default="yes" Text="安装">
+          <Publish Event="SetTargetPath" Value="INSTALLFOLDER" Order="1" />
+          <Publish Event="EndDialog" Value="Return" Order="2" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="281" Y="103" Width="67" Height="19" Cancel="yes" Text="取消">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+    </UI>
+    <InstallUISequence>
+      <Show Dialog="DeskFencesLocation" After="CostFinalize" Condition="NOT Installed AND NOT PREVIOUSINSTALLFOLDER" />
+    </InstallUISequence>
+  </Package>
+</Wix>

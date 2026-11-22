@@ -1,0 +1,16 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "wallpaper_ids.h"
+
+IDD_WALLPAPER_PICKER DIALOGEX 0, 0, 350, 234
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "从壁纸取色"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "点击壁纸预览取色，也可用方向键调整取样点。", -1, 9, 9, 330, 13
+    CONTROL "", IDC_WALLPAPER_PREVIEW, "Static", SS_OWNERDRAW | SS_NOTIFY | WS_TABSTOP | WS_BORDER, 9, 27, 332, 152
+    CONTROL "", IDC_WALLPAPER_SWATCH, "Static", SS_OWNERDRAW | WS_BORDER, 9, 186, 28, 14
+    LTEXT "正在读取当前屏幕的壁纸…", IDC_WALLPAPER_STATUS, 44, 187, 297, 13
+    DEFPUSHBUTTON "使用颜色", IDOK, 201, 209, 67, 15
+    PUSHBUTTON "取消", IDCANCEL, 274, 209, 67, 15
+END

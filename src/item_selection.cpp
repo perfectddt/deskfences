@@ -1,0 +1,197 @@
+#include "item_selection.h"
+#include <commctrl.h>
+#include <windowsx.h>
+#include <algorithm>
+#include <utility>
+
+namespace selection {
+namespace {
+constexpr UINT_PTR subclassId = 84;
+constexpr UINT_PTR scrollTimer = 84;
+constexpr wchar_t property[] = L"DeskFences.ItemSelection";
+struct State {
+    Geometry geometry;
+    bool dragging = false;
+    bool control = false;
+    bool additive = false;
+    POINT start{}, end{};
+    int offset = 0;
+    std::vector<bool> baseline;
+};
+void Notify(HWND list) {
+    InvalidateRect(list,nullptr,FALSE);
+    PostMessageW(GetParent(list),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(list),LBN_SELCHANGE),reinterpret_cast<LPARAM>(list));
+}
+RECT Rectangle(const State& state) {
+    const LONG startY = state.start.y - (state.geometry.offset() - state.offset);
+    return {std::min(state.start.x,state.end.x),std::min(startY,state.end.y),
+        std::max(state.start.x,state.end.x),std::max(startY,state.end.y)};
+}
+void Update(HWND list,State& state) {
+    const auto rect = Rectangle(state);
+    const int count = static_cast<int>(SendMessageW(list,LB_GETCOUNT,0,0));
+    for (int index=0; index<count; ++index) {
+        const auto bounds = state.geometry.item(index);
+        RECT intersection{};
+        const bool hit = IntersectRect(&intersection,&rect,&bounds) != FALSE;
+        const bool before = static_cast<std::size_t>(index) < state.baseline.size() && state.baseline[index];
+        const bool selected = state.control ? before != hit : hit || (state.additive && before);
+        if ((SendMessageW(list,LB_GETSEL,index,0) > 0) != selected)
+            SendMessageW(list,LB_SETSEL,selected,index);
+    }
+    Notify(list);
+}
+void End(HWND list,State& state,bool restore) {
+    if (!state.dragging) return;
+    state.dragging = false;
+    KillTimer(list,scrollTimer);
+    if (restore) {
+        for (std::size_t index=0; index<state.baseline.size(); ++index)
+            SendMessageW(list,LB_SETSEL,state.baseline[index],index);
+    }
+    state.baseline.clear();
+    if (GetCapture() == list) ReleaseCapture();
+    Notify(list);
+}
+void Paint(HWND list,const State& state) {
+    if (!state.dragging) return;
+    auto rect = Rectangle(state);
+    const auto viewport = state.geometry.viewport();
+    if (!IntersectRect(&rect,&rect,&viewport)) return;
+    const auto dc = GetDC(list);
+    const auto memory = CreateCompatibleDC(dc);
+    const auto bitmap = CreateCompatibleBitmap(dc,1,1);
+    const auto old = SelectObject(memory,bitmap);
+    SetPixel(memory,0,0,RGB(56,174,240));
+    AlphaBlend(dc,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,
+        memory,0,0,1,1,BLENDFUNCTION{AC_SRC_OVER,0,45,0});
+    const auto brush = CreateSolidBrush(RGB(74,194,248));
+    FrameRect(dc,&rect,brush);
+    DeleteObject(brush);
+    SelectObject(memory,old);
+    DeleteObject(bitmap);
+    DeleteDC(memory);
+    ReleaseDC(list,dc);
+}
+LRESULT CALLBACK Proc(HWND list,UINT message,WPARAM wParam,LPARAM lParam,UINT_PTR id,DWORD_PTR data) {
+    auto& state = *reinterpret_cast<State*>(data);
+    if (message == LB_SETCURSEL) {
+        SendMessageW(list,LB_SETSEL,FALSE,-1);
+        const int index = static_cast<int>(wParam);
+        if (index < 0 || index >= SendMessageW(list,LB_GETCOUNT,0,0)) return LB_ERR;
+        SendMessageW(list,LB_SETSEL,TRUE,index);
+        SendMessageW(list,LB_SETCARETINDEX,index,FALSE);
+        SendMessageW(list,LB_SETANCHORINDEX,index,0);
+        return index;
+    }
+    if (message == LB_GETCURSEL) {
+        if (SendMessageW(list,LB_GETSELCOUNT,0,0) <= 0) return LB_ERR;
+        const auto caret = SendMessageW(list,LB_GETCARETINDEX,0,0);
+        if (SendMessageW(list,LB_GETSEL,caret,0) > 0) return caret;
+        int first = 0;
+        return SendMessageW(list,LB_GETSELITEMS,1,reinterpret_cast<LPARAM>(&first)) > 0 ? first : LB_ERR;
+    }
+    if (message == WM_KEYDOWN && wParam == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+        SendMessageW(list,LB_SETSEL,TRUE,-1);
+        Notify(list);
+        return 0;
+    }
+    if (message == WM_KEYDOWN && wParam == VK_ESCAPE && state.dragging) { End(list,state,true); return 0; }
+    if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
+        const POINT point{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+        const auto viewport = state.geometry.viewport();
+        if (!PtInRect(&viewport,point)) return DefSubclassProc(list,message,wParam,lParam);
+        const int count = static_cast<int>(SendMessageW(list,LB_GETCOUNT,0,0));
+        int hit = -1;
+        for (int index=0; index<count; ++index) {
+            const auto rect = state.geometry.item(index);
+            if (PtInRect(&rect,point)) { hit=index; break; }
+        }
+        SetFocus(list);
+        if (hit >= 0) {
+            Choose(list,hit,wParam);
+            if (message == WM_LBUTTONDBLCLK)
+                PostMessageW(GetParent(list),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(list),LBN_DBLCLK),reinterpret_cast<LPARAM>(list));
+        } else {
+            state.control = (wParam & MK_CONTROL) != 0;
+            state.additive = (wParam & MK_SHIFT) != 0;
+            state.start = state.end = point;
+            state.offset = state.geometry.offset();
+            state.baseline.resize(count);
+            for (int index=0; index<count; ++index) state.baseline[index] = SendMessageW(list,LB_GETSEL,index,0) > 0;
+            if (!state.control && !state.additive) SendMessageW(list,LB_SETSEL,FALSE,-1);
+            state.dragging = true;
+            SetCapture(list);
+            SetTimer(list,scrollTimer,40,nullptr);
+            Notify(list);
+        }
+        return 0;
+    }
+    if (message == WM_MOUSEMOVE && state.dragging) {
+        state.end = {GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+        Update(list,state);
+        return 0;
+    }
+    if (message == WM_TIMER && wParam == scrollTimer && state.dragging) {
+        const auto viewport = state.geometry.viewport();
+        if (state.end.y < viewport.top || state.end.y >= viewport.bottom) {
+            state.geometry.scroll(state.end.y < viewport.top ? -1 : 1);
+            Update(list,state);
+        }
+        return 0;
+    }
+    if (message == WM_LBUTTONUP && state.dragging) { End(list,state,false); return 0; }
+    if (message == WM_CANCELMODE || message == WM_CAPTURECHANGED || message == LB_RESETCONTENT ||
+        message == LB_DELETESTRING || message == LB_INSERTSTRING) End(list,state,false);
+    if (message == WM_PAINT) {
+        const auto result = DefSubclassProc(list,message,wParam,lParam);
+        Paint(list,state);
+        return result;
+    }
+    if (message == WM_NCDESTROY) {
+        KillTimer(list,scrollTimer);
+        RemoveWindowSubclass(list,Proc,id);
+        RemovePropW(list,property);
+        delete &state;
+    }
+    return DefSubclassProc(list,message,wParam,lParam);
+}
+}
+bool Install(HWND list,Geometry geometry) {
+    if (GetPropW(list,property)) return true;
+    auto* state = new State{};
+    state->geometry = std::move(geometry);
+    if (SetPropW(list,property,state)) {
+        if (SetWindowSubclass(list,Proc,subclassId,reinterpret_cast<DWORD_PTR>(state))) return true;
+        RemovePropW(list,property);
+    }
+    delete state;
+    return false;
+}
+bool Active(HWND list) {
+    const auto* state = static_cast<State*>(GetPropW(list,property));
+    return state && state->dragging;
+}
+std::vector<int> Indices(HWND list) {
+    const int count = static_cast<int>(SendMessageW(list,LB_GETSELCOUNT,0,0));
+    std::vector<int> result(static_cast<std::size_t>(std::max(0,count)));
+    if (count > 0) SendMessageW(list,LB_GETSELITEMS,count,reinterpret_cast<LPARAM>(result.data()));
+    return result;
+}
+void Choose(HWND list,int index,WPARAM modifiers) {
+    const int count = static_cast<int>(SendMessageW(list,LB_GETCOUNT,0,0));
+    if (index < 0 || index >= count) return;
+    if (modifiers & MK_SHIFT) {
+        const int anchor = std::clamp(static_cast<int>(SendMessageW(list,LB_GETANCHORINDEX,0,0)),0,count-1);
+        if (!(modifiers & MK_CONTROL)) SendMessageW(list,LB_SETSEL,FALSE,-1);
+        SendMessageW(list,LB_SELITEMRANGE,TRUE,MAKELPARAM(std::min(anchor,index),std::max(anchor,index)));
+    } else {
+        const bool selected = SendMessageW(list,LB_GETSEL,index,0) > 0;
+        if (!(modifiers & MK_CONTROL)) SendMessageW(list,LB_SETSEL,FALSE,-1);
+        SendMessageW(list,LB_SETSEL,!(modifiers & MK_CONTROL) || !selected,index);
+        SendMessageW(list,LB_SETANCHORINDEX,index,0);
+    }
+    SendMessageW(list,LB_SETCARETINDEX,index,FALSE);
+    Notify(list);
+}
+}
