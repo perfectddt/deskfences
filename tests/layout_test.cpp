@@ -199,7 +199,7 @@ int main() {
     changed.front().appearance.managedStyle = {RGB(230,240,250),RGB(50,60,70),18,false,true,L"Segoe UI"};
     changed.front().appearance.desktopStyle = {RGB(123,45,67),RGB(12,34,56),17,true,false,L"Consolas"};
     changed.front().desktopItems = {changed.front().paths.front()};
-    changed.front().appearance.ruleReference = false;
+    changed.front().appearance.ruleMode = files::DropMode::Desktop;
     changed.front().appearance.locked = true;
     passed &= check(layout::Save(file,changed),"Item styles could not be saved.");
     const auto styled = layout::Load(file);
@@ -211,7 +211,7 @@ int main() {
         styled->front().appearance.desktopStyle.font == L"Consolas" &&
         styled->front().appearance.desktopStyle.color == RGB(123,45,67) &&
         styled->front().desktopItems == changed.front().desktopItems &&
-        !styled->front().appearance.ruleReference,"Item styles and rule transfer mode must round-trip.");
+        styled->front().appearance.ruleMode == files::DropMode::Desktop,"Item styles and rule transfer mode must round-trip.");
     changed = original;
     changed.resize(1);
     changed.front().paths.clear();
@@ -255,7 +255,7 @@ int main() {
     }
     const auto beforeItemStyles = layout::Load(file);
     passed &= check(beforeItemStyles && beforeItemStyles->front().paths == first.paths &&
-        beforeItemStyles->front().appearance.ruleReference &&
+        beforeItemStyles->front().appearance.ruleMode == files::DropMode::Reference &&
         beforeItemStyles->front().appearance.referenceStyle.color == RGB(156,166,184),
         "DFLG profiles must retain their paths and adopt the reference style defaults.");
     // Remove the empty managed-folder field to reconstruct the previous format.

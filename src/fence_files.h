@@ -1,4 +1,5 @@
 #pragma once
+#include "drop_mode.h"
 #include <windows.h>
 #include <oleidl.h>
 #include <filesystem>
@@ -14,7 +15,6 @@ struct MoveResult {
     bool complete = false;
 };
 MoveResult Move(HWND owner, const Paths& sources, const std::filesystem::path& destination);
-enum class DropMode { Desktop, Reference, Folder };
 inline constexpr DWORD altModifier = 0x20; // OLE grfKeyState MK_ALT
 DropMode ModeForKeys(DWORD keys);
 using Drop = std::function<bool(const Paths&, DropMode)>;

@@ -3079,6 +3079,7 @@ void OpenSettings(Fence& fence) {
     app.settingsOpen = true;
     settings::Context context;
     context.rulesAvailable = fence.portalRoot.empty();
+    context.layoutFile = app.layoutFile;
     context.open = [&fence,&app](int page, HWND host) {
         if (page == 0) OpenAppearance(fence);
         if (page == 1) SendMessageW(fence.window,WM_COMMAND,desktopImportId,0);
@@ -3148,7 +3149,7 @@ void ApplyNewDesktopFiles(Application& app, const desktop::Catalog& catalog) {
         }
         for (const auto& fence : app.fences) {
             if (fence->autoRule && fence->autoRule->Matches(item->name, item->reference, true)) {
-                if (ImportFiles(*fence,{std::filesystem::path(item->reference)},fence->appearance.ruleReference)) {
+                if (ImportFiles(*fence,{std::filesystem::path(item->reference)},fence->appearance.ruleMode)) {
                     changed = fence.get();
                     sortPending[&fence - app.fences.data()] = fence->appearance.sortBy != layout::SortBy::None;
                 }
@@ -4437,7 +4438,7 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
                 destinations.push_back(item->window);
             }
             auto choice = desktop::ChooseReferences(fence->app.instance, window, fence->ruleText,
-                fence->app.layoutFile, labels, selected);
+                fence->app.layoutFile, labels, selected, fence->autoRule ? fence->appearance.ruleMode : files::DropMode::Desktop);
             fence->app.desktopPickerOpen = false;
             Fence* target = nullptr;
             if (choice.destination < destinations.size()) {
@@ -4448,7 +4449,7 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
             if (choice.rule) {
                 auto previousText = std::exchange(target->ruleText, std::move(*choice.rule));
                 auto previousRule = std::move(target->autoRule);
-                const bool previousMode = std::exchange(target->appearance.ruleReference,choice.reference);
+                const auto previousMode = std::exchange(target->appearance.ruleMode,choice.mode);
                 auto rule = desktop::ParseRule(target->ruleText.extensions, target->ruleText.keyword);
                 target->autoRule = rule && !rule->Empty() ? std::move(rule) : std::nullopt;
                 if (SaveChanges(*target)) {
@@ -4456,14 +4457,14 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
                 } else {
                     target->ruleText = std::move(previousText);
                     target->autoRule = std::move(previousRule);
-                    target->appearance.ruleReference = previousMode;
+                    target->appearance.ruleMode = previousMode;
                     UpdateTitle(*target);
                 }
                 return 0;
             }
             files::Paths paths;
             for (const auto& reference : choice.references) paths.emplace_back(reference);
-            if (!paths.empty()) ImportFiles(*target,paths,choice.reference);
+            if (!paths.empty()) ImportFiles(*target,paths,choice.mode);
             return 0;
         }
         if (command == refreshId && !fence->portalRoot.empty()) {

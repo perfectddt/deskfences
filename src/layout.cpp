@@ -206,9 +206,10 @@ bool ReadFence(std::istream& input, FenceState& state, bool hasFolder, bool hasR
             item->italic = flags & 2;
         }
         unsigned flags = 0;
-        if (!Read(input,flags) || flags > 3) return false;
+        if (!Read(input,flags) || flags > 5) return false;
         state.appearance.locked = flags & 1;
-        state.appearance.ruleReference = flags & 2;
+        state.appearance.ruleMode = (flags & 4) ? files::DropMode::Desktop :
+            (flags & 2) ? files::DropMode::Reference : files::DropMode::Folder;
     }
     if (hasDesktopItems) {
         auto& item = state.appearance.desktopStyle;
@@ -450,7 +451,9 @@ bool Save(const std::filesystem::path& file, const State& state) {
                 Write(output,static_cast<unsigned>((item->bold ? 1 : 0) | (item->italic ? 2 : 0)));
                 WriteText(output,item->font);
             }
-            Write(output,static_cast<unsigned>((fence.appearance.locked ? 1 : 0) | (fence.appearance.ruleReference ? 2 : 0)));
+            const auto mode = fence.appearance.ruleMode;
+            Write(output, (fence.appearance.locked ? 1u : 0u) |
+                (mode == files::DropMode::Desktop ? 4u : mode == files::DropMode::Reference ? 2u : 0u));
             const auto& item = fence.appearance.desktopStyle;
             Write(output,item.color);
             Write(output,item.iconTint);

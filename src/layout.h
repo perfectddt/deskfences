@@ -1,4 +1,5 @@
 #pragma once
+#include "drop_mode.h"
 
 #include <windows.h>
 
@@ -73,7 +74,7 @@ struct Appearance {
     ItemStyle managedStyle;
     ItemStyle desktopStyle;
     bool locked = false;
-    bool ruleReference = true;
+    files::DropMode ruleMode = files::DropMode::Reference;
 };
 
 struct DisplayPlacement {

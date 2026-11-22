@@ -2,9 +2,11 @@
 #include "dialog_style.h"
 #include "text_match.h"
 #include "ui_theme.h"
+#include <shlobj.h>
 #include <windowsx.h>
 #include <array>
 #include <algorithm>
+#include <string>
 
 namespace settings {
 namespace {
@@ -15,7 +17,7 @@ constexpr std::array glyphs{L"\uE790",L"\uE8F1",L"\uE91B",L"\uE74C",L"\uE765",L"
 constexpr std::array keywords{
     L"外观 颜色 配色 RGB 图标大小 标题字体 字体 透明度 毛玻璃 圆角 对齐 卷起",
     L"分区规则 扩展名 正则表达式 历史规则 规则名称 重命名",
-    L"布局 快照 图片 搜索布局 恢复布局",L"插件 便签 搜索插件",L"快捷键 热键 Peek",
+    L"布局 快照 图片 搜索布局 恢复布局 导出配置",L"插件 便签 搜索插件",L"快捷键 热键 Peek",
     L"桌面页面 显示器 分辨率 页面数量 切换 滚轮 鼠标 拖动",
     L"桌面整理 组合规则 满足条件 发送目标 移动文件 自动整理",L"文件显示 引用字体 实际文件 字体样式 图标染色",
     L"样式模板 保存样式 调用模板 DeskBox 初始样式",L"界面主题 设置配色 深色 浅色 明亮 石墨灰 自定义颜色"};
@@ -38,6 +40,87 @@ struct Session {
     HFONT body = nullptr;
     HFONT icons = nullptr;
 };
+int CopyConfiguration(const std::filesystem::path& source, const std::filesystem::path& destination) {
+    std::error_code error;
+    if (std::filesystem::is_regular_file(source, error)) {
+        std::filesystem::create_directories(destination.parent_path(), error);
+        std::filesystem::copy_file(source, destination, std::filesystem::copy_options::overwrite_existing, error);
+        return error ? -1 : 1;
+    }
+    if (!std::filesystem::is_directory(source, error)) return 0;
+    int copied = 0;
+    for (std::filesystem::recursive_directory_iterator item(source,
+            std::filesystem::directory_options::skip_permission_denied, error), end;
+         !error && item != end; item.increment(error)) {
+        const auto relative = std::filesystem::relative(item->path(), source, error);
+        if (error) return -1;
+        const auto target = destination / relative;
+        if (item->is_regular_file(error)) {
+            std::filesystem::create_directories(target.parent_path(), error);
+            std::filesystem::copy_file(item->path(), target, std::filesystem::copy_options::overwrite_existing, error);
+            if (error) return -1;
+            ++copied;
+        } else if (!error && item->is_directory(error) && !error) {
+            std::filesystem::create_directories(target, error);
+            if (error) return -1;
+        }
+    }
+    return error ? -1 : copied;
+}
+void ExportConfiguration(HWND owner, const std::filesystem::path& layoutFile) {
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(layoutFile, error)) {
+        MessageBoxW(owner, L"当前没有可导出的配置。", L"导出配置", MB_ICONINFORMATION);
+        return;
+    }
+    IFileOpenDialog* dialog = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
+        MessageBoxW(owner, L"无法打开文件夹选择窗口。", L"导出配置", MB_ICONWARNING);
+        return;
+    }
+    DWORD options = 0;
+    dialog->GetOptions(&options);
+    dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    dialog->SetTitle(L"选择配置导出位置");
+    dialog->SetOkButtonLabel(L"导出");
+    const auto shown = dialog->Show(owner);
+    IShellItem* chosen = nullptr;
+    PWSTR selected = nullptr;
+    if (SUCCEEDED(shown)) dialog->GetResult(&chosen);
+    if (chosen) chosen->GetDisplayName(SIGDN_FILESYSPATH, &selected);
+    dialog->Release();
+    if (chosen) chosen->Release();
+    if (shown == HRESULT_FROM_WIN32(ERROR_CANCELLED) || !selected) {
+        CoTaskMemFree(selected);
+        return;
+    }
+    const std::filesystem::path destination(selected);
+    CoTaskMemFree(selected);
+    const auto stem = layoutFile.stem().native();
+    const auto parent = layoutFile.parent_path();
+    const std::filesystem::path sources[]{
+        layoutFile,
+        parent / (stem + L"-pages.bin"),
+        parent / (stem + L"-peek.bin"),
+        parent / (stem + L"-ui-theme.bin"),
+        parent / (stem + L"-rules"),
+        parent / (stem + L"-appearance-templates"),
+        parent / (stem + L"-organizer"),
+        parent / (stem + L"-snapshots"),
+        parent / (stem + L"-plugins"),
+    };
+    int copied = 0;
+    bool failed = false;
+    for (const auto& source : sources) {
+        const auto count = CopyConfiguration(source, destination / source.filename());
+        if (count < 0) failed = true;
+        else copied += count;
+    }
+    const auto summary = (failed ? L"部分配置未能导出。已完成 " : L"已导出 ") + std::to_wstring(copied) +
+        L" 个文件到：\n" + destination.native() +
+        L"\n\n包含布局、围栏外观、分区规则、样式模板、整理方案、桌面页面、快捷键、界面主题、快照和插件配置。不包含围栏中的实际文件。";
+    MessageBoxW(owner, summary.c_str(), L"导出配置", failed ? MB_ICONWARNING : MB_ICONINFORMATION);
+}
 bool CanLeave(HWND window) {
     const auto child = static_cast<HWND>(GetPropW(window, L"DeskFences.SettingsChild"));
     if (!child) return true;
@@ -70,6 +153,7 @@ INT_PTR CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
         SendDlgItemMessageW(window,601,LB_SETITEMHEIGHT,0,Scale(window,48));
         SendDlgItemMessageW(window,602,0x1501,TRUE,reinterpret_cast<LPARAM>(L"搜索设置"));
         SendDlgItemMessageW(window,602,WM_SETFONT,reinterpret_cast<WPARAM>(session.body),TRUE);
+        SendDlgItemMessageW(window,609,WM_SETFONT,reinterpret_cast<WPARAM>(session.body),TRUE);
         PostMessageW(window,loadPage,0,0);
         SendMessageW(window,WM_SIZE,0,0);
         return TRUE;
@@ -88,8 +172,11 @@ INT_PTR CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
         MoveWindow(GetDlgItem(window,601),inset,top,width-inset*2,client.bottom-top-Scale(window,90),TRUE);
         MoveWindow(GetDlgItem(window,607),Scale(window,22),client.bottom-Scale(window,76),width-Scale(window,38),Scale(window,58),TRUE);
         ShowWindow(GetDlgItem(window,607),session->sidebarWidth < 180 ? SW_HIDE : SW_SHOWNA);
-        MoveWindow(GetDlgItem(window,602),width+boardMargin,Scale(window,10),
-            std::max(100L,std::min<LONG>(Scale(window,460),client.right-width-Scale(window,92))),Scale(window,32),TRUE);
+        const int exportWidth=Scale(window,96);
+        const int exportLeft=client.right-Scale(window,56)-exportWidth;
+        const int searchWidth=std::max(100,exportLeft-width-boardMargin-Scale(window,8));
+        MoveWindow(GetDlgItem(window,602),width+boardMargin,Scale(window,10),searchWidth,Scale(window,32),TRUE);
+        MoveWindow(GetDlgItem(window,609),exportLeft,Scale(window,10),exportWidth,Scale(window,32),TRUE);
         MoveWindow(GetDlgItem(window,604),client.right-Scale(window,48),Scale(window,8),Scale(window,36),Scale(window,32),TRUE);
         // 版面：相对标题下方/侧栏右侧内容区，左右边距=boardMargin，上下边距=boardMargin。
         ui::LayoutPage(window,width+boardMargin,Scale(window,114)+boardMargin);
@@ -201,6 +288,10 @@ INT_PTR CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
         }
         session->loading=false;
         if (session->closing) EndDialog(window,0);
+        return TRUE;
+    }
+    if (message == WM_COMMAND && LOWORD(wParam) == 609) {
+        ExportConfiguration(window, session->context.layoutFile);
         return TRUE;
     }
     if (message == WM_COMMAND && LOWORD(wParam) == 608) {

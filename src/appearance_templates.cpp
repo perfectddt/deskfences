@@ -59,7 +59,7 @@ INT_PTR CALLBACK Proc(HWND dialog,UINT message,WPARAM wParam,LPARAM parameter) {
         } else {
             auto style = item.style;
             style.name = editor->current.name;
-            style.ruleReference = editor->current.ruleReference;
+            style.ruleMode = editor->current.ruleMode;
             style.locked = editor->current.locked;
             SetDlgItemTextW(dialog,835,editor->apply(std::move(style)) ? L"样式已应用到当前围栏。" : L"应用失败，原样式已保留。");
         }

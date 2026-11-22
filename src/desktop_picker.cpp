@@ -69,7 +69,8 @@ void UpdateSelection(HWND dialog, const Picker& picker) {
     EnableWindow(GetDlgItem(dialog, IDC_RULE_PREVIEW), picker.populated);
     if (picker.populated) {
         const auto label = L"已选择 " + std::to_wstring(std::max<LRESULT>(0, count)) +
-                           (picker.result.reference ? L" 项，将添加引用。" : L" 项，将移动到目标围栏。") +
+                           (picker.result.mode == files::DropMode::Reference ? L" 项，将添加引用。" :
+                            picker.result.mode == files::DropMode::Folder ? L" 项，将移入围栏文件夹。" : L" 项，将在围栏中显示。") +
                            (picker.catalog->limited ? L" 桌面项目列表已截断。" : L"");
         SetDlgItemTextW(dialog, IDC_DESKTOP_STATUS, label.c_str());
     }
@@ -189,9 +190,13 @@ INT_PTR CALLBACK PickerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
     if (message == WM_INITDIALOG) {
         auto* picker = reinterpret_cast<Picker*>(lParam);
         SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(picker));
-        for (const auto* label : {L"添加引用（保留原文件）",L"移动到围栏"})
+        for (const auto* label : {L"普通拖动 · 保存在桌面",L"Ctrl · 添加引用（保留原文件）",L"Alt · 移入围栏文件夹"})
             SendDlgItemMessageW(dialog,IDC_TRANSFER_MODE,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
-        SendDlgItemMessageW(dialog,IDC_TRANSFER_MODE,CB_SETCURSEL,0,0);
+        const auto mode = picker->result.mode;
+        SendDlgItemMessageW(dialog,IDC_TRANSFER_MODE,CB_SETCURSEL,
+            mode == files::DropMode::Reference ? 1 : mode == files::DropMode::Folder ? 2 : 0,0);
+        SetDlgItemTextW(dialog,IDOK,mode == files::DropMode::Reference ? L"添加引用" :
+            mode == files::DropMode::Folder ? L"移入文件夹" : L"在围栏中显示");
         SendDlgItemMessageW(dialog,IDC_RULE_NAME,EM_SETLIMITTEXT,80,0);
         SendDlgItemMessageW(dialog, IDC_RULE_EXTENSIONS, EM_SETLIMITTEXT, ruleTextLimit, 0);
         SendDlgItemMessageW(dialog, IDC_RULE_KEYWORD, EM_SETLIMITTEXT, ruleTextLimit, 0);
@@ -267,8 +272,10 @@ INT_PTR CALLBACK PickerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
     switch (LOWORD(wParam)) {
     case IDC_TRANSFER_MODE:
         if (HIWORD(wParam) == CBN_SELCHANGE) {
-            picker->result.reference = SendDlgItemMessageW(dialog,IDC_TRANSFER_MODE,CB_GETCURSEL,0,0) == 0;
-            SetDlgItemTextW(dialog,IDOK,picker->result.reference ? L"添加引用" : L"移动到围栏");
+            const auto index = SendDlgItemMessageW(dialog,IDC_TRANSFER_MODE,CB_GETCURSEL,0,0);
+            picker->result.mode = index == 1 ? files::DropMode::Reference :
+                index == 2 ? files::DropMode::Folder : files::DropMode::Desktop;
+            SetDlgItemTextW(dialog,IDOK,index == 1 ? L"添加引用" : index == 2 ? L"移入文件夹" : L"在围栏中显示");
             UpdateSelection(dialog,*picker);
         }
         return TRUE;
@@ -364,8 +371,8 @@ INT_PTR CALLBACK PickerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
 }
 
 PickerResult ChooseReferences(HINSTANCE instance, HWND owner, const RuleText& rule,
-    const std::filesystem::path& layoutFile,const std::vector<std::wstring>& destinations,std::size_t selected) {
-    Picker picker{rule, {}, {{}, {}, selected}, false, layoutFile, destinations, {}};
+    const std::filesystem::path& layoutFile,const std::vector<std::wstring>& destinations,std::size_t selected,files::DropMode mode) {
+    Picker picker{rule, {}, {{}, {}, selected, mode}, false, layoutFile, destinations, {}};
     ui::ShowDialog(instance, MAKEINTRESOURCEW(IDD_DESKTOP_PICKER), owner, PickerProc,
                     reinterpret_cast<LPARAM>(&picker));
     return std::move(picker.result);
