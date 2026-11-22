@@ -1,0 +1,2 @@
+#include "app_icon_ids.h"
+IDI_DESKFENCES ICON "deskfences.ico"

@@ -6,6 +6,7 @@
 #include <windowsx.h>
 #include <dwmapi.h>
 
+#include "app_icon_ids.h"
 #include "appearance.h"
 #include "appearance_templates.h"
 #include "layout.h"
@@ -118,6 +119,7 @@ constexpr UINT_PTR fadeFrameTimer = 8;
 constexpr UINT_PTR ruleDebounceTimer = 3;
 constexpr UINT_PTR ruleReadTimer = 4;
 constexpr UINT_PTR topologyTimer = 5;
+constexpr UINT_PTR trayRetryTimer = 6;
 constexpr UINT trayIconId = 1;
 constexpr wchar_t fenceClass[] = L"DeskFences.Prototype";
 constexpr wchar_t trayClass[] = L"DeskFences.Tray";
@@ -277,6 +279,7 @@ struct Application {
     bool appearanceOpen = false;
     bool settingsOpen = false;
     bool movingFiles = false;
+    HWND fileDragSource = nullptr;
     bool organizerEnabled = false;
     std::vector<organizer::Plan> organizingPlans;
     std::optional<layout::State> pendingRestore;
@@ -1179,6 +1182,8 @@ LRESULT CALLBACK FadeChild(HWND window, UINT message, WPARAM wParam, LPARAM lPar
     return DefSubclassProc(window, message, wParam, lParam);
 }
 
+void DragFenceItems(Fence& fence);
+
 void TrackFadeChild(Fence& fence, HWND window) {
     if (!window) return;
     SetWindowSubclass(window, FadeChild, 1, reinterpret_cast<DWORD_PTR>(&fence));
@@ -1207,7 +1212,8 @@ void TrackFadeChild(Fence& fence, HWND window) {
         },
         [&fence](int direction) {
             SendMessageW(fence.list,WM_VSCROLL,direction < 0 ? SB_LINEUP : SB_LINEDOWN,0);
-        }});
+        },
+        [&fence] { DragFenceItems(fence); }});
 }
 
 bool ApplyFenceAppearance(Fence& fence, const layout::Appearance& style) {
@@ -2716,6 +2722,71 @@ bool ImportFiles(Fence& fence, const files::Paths& sources, files::DropMode mode
     return saved && complete;
 }
 
+void DragFenceItems(Fence& fence) {
+    auto& app = fence.app;
+    if (app.fileDragSource || app.movingFiles) return;
+    std::vector<std::wstring> paths;
+    std::vector<PCIDLIST_ABSOLUTE> ids;
+    for (const auto index : selection::Indices(fence.list)) {
+        std::optional<std::wstring> path;
+        if (fence.portalRoot.empty()) path = ReadItem(fence.list,index);
+        else if (const auto* entry = PortalEntry(fence,index)) path = (fence.listing.folder / entry->name).native();
+        PIDLIST_ABSOLUTE id = nullptr;
+        if (path && SUCCEEDED(SHParseDisplayName(path->c_str(),nullptr,&id,0,nullptr))) {
+            paths.push_back(std::move(*path));
+            ids.push_back(id);
+        }
+    }
+    if (ids.empty()) return;
+    IShellItemArray* items = nullptr;
+    const auto result = SHCreateShellItemArrayFromIDLists(static_cast<UINT>(ids.size()),ids.data(),&items);
+    for (const auto id : ids) CoTaskMemFree(const_cast<ITEMIDLIST*>(id));
+    if (FAILED(result)) return;
+    IDataObject* data = nullptr;
+    const auto bound = items->BindToHandler(nullptr,BHID_DataObject,IID_PPV_ARGS(&data));
+    items->Release();
+    if (FAILED(bound)) return;
+
+    const HWND source = fence.window;
+    app.fileDragSource = source;
+    DWORD effect = DROPEFFECT_NONE;
+    const auto dropped = SHDoDragDrop(fence.list,data,nullptr,DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,&effect);
+    app.fileDragSource = nullptr;
+    data->Release();
+    if (dropped != DRAGDROP_S_DROP || !(effect & DROPEFFECT_MOVE)) return;
+
+    // Resolve the fence again because the native drag loop can dispatch window messages.
+    const auto live = std::find_if(app.fences.begin(),app.fences.end(),[source](const auto& item) {
+        return item->window == source;
+    });
+    if (live == app.fences.end()) return;
+    auto& current = **live;
+    if (!current.portalRoot.empty()) {
+        LoadPortal(current,current.listing.folder,Navigation::Refresh);
+        return;
+    }
+    POINT cursor{};
+    const HWND desktopList = desktop::FindIconList();
+    const bool onDesktop = desktopList && GetCursorPos(&cursor) && WindowFromPoint(cursor) == desktopList;
+    bool changed = false;
+    for (const auto& path : paths) {
+        const auto index = SendMessageW(current.list,LB_FINDSTRINGEXACT,-1,reinterpret_cast<LPARAM>(path.c_str()));
+        if (index == LB_ERR) continue;
+        const bool stillExists = GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (stillExists && !(onDesktop && current.desktopItems.contains(path))) continue;
+        current.desktopItems.erase(path);
+        current.itemInfo.erase(path);
+        SendMessageW(current.list,LB_DELETESTRING,index,0);
+        changed = true;
+    }
+    if (changed) {
+        SaveChanges(current);
+        SyncDesktopIcons(app);
+        InvalidateRect(current.list,nullptr,FALSE);
+        UpdateSidePane(current);
+    }
+}
+
 bool OrganizeItem(Application& app, const desktop::Item& item) {
     if (app.suppressedDesktopItems.contains(item.reference)) return false;
     for (const auto& plan : app.organizingPlans) {
@@ -3130,17 +3201,21 @@ NOTIFYICONDATAW TrayIcon(const Application& app) {
 
 void CreateTrayIcon(Application& app) {
     auto icon = TrayIcon(app);
-    // TaskbarCreated can also be broadcast when the taskbar's DPI changes.
-    Shell_NotifyIconW(NIM_DELETE, &icon);
     icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     icon.uCallbackMessage = trayEvent;
-    icon.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    const UINT dpi = GetDpiForSystem();
+    const auto custom = static_cast<HICON>(LoadImageW(app.instance, MAKEINTRESOURCEW(IDI_DESKFENCES), IMAGE_ICON,
+        GetSystemMetricsForDpi(SM_CXSMICON,dpi), GetSystemMetricsForDpi(SM_CYSMICON,dpi), LR_DEFAULTCOLOR));
+    icon.hIcon = custom ? custom : LoadIconW(nullptr, IDI_APPLICATION);
     lstrcpynW(icon.szTip, L"DeskFences · 显示或隐藏围栏", ARRAYSIZE(icon.szTip));
-    app.trayReady = Shell_NotifyIconW(NIM_ADD, &icon) != FALSE;
+    app.trayReady = Shell_NotifyIconW(NIM_MODIFY, &icon) || Shell_NotifyIconW(NIM_ADD, &icon);
+    if (custom) DestroyIcon(custom);
     icon.uVersion = NOTIFYICON_VERSION_4;
     app.modernTray = app.trayReady && Shell_NotifyIconW(NIM_SETVERSION, &icon);
-    if (!app.trayReady && app.fencesHidden && !app.peekShortcut.Registered()) {
-        ToggleVisibility(app);
+    if (app.trayReady) KillTimer(app.tray,trayRetryTimer);
+    else {
+        SetTimer(app.tray,trayRetryTimer,2000,nullptr);
+        if (app.fencesHidden && !app.peekShortcut.Registered()) ToggleVisibility(app);
     }
 }
 
@@ -3418,6 +3493,10 @@ LRESULT CALLBACK TrayProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         SetTimer(window, topologyTimer, 200, nullptr);
         return 0;
     }
+    if (app && message == WM_TIMER && wParam == trayRetryTimer) {
+        CreateTrayIcon(*app);
+        return 0;
+    }
     if (app && message == WM_TIMER && wParam == desktopIconsTimer) {
         SyncDesktopIcons(*app, false);
         return 0;
@@ -3650,7 +3729,9 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
             AppendMenuW(actions, MF_STRING, removeId, L"移出围栏");
             AppendMenuW(actions, MF_STRING, openFilesId, L"打开围栏文件夹");
             AppendMenuW(actions, MF_STRING, closeFenceId, L"关闭围栏");
-            const auto receive = [fence](const files::Paths& paths, files::DropMode mode) { return ImportFiles(*fence, paths, mode); };
+            const auto receive = [fence](const files::Paths& paths, files::DropMode mode) {
+                return fence->app.fileDragSource != fence->window && ImportFiles(*fence, paths, mode);
+            };
             const auto notice = [fence](bool active, files::DropMode mode) {
                 const std::wstring hint = !active ? L"" : mode == files::DropMode::Reference ? L"添加引用 · 保留原路径" :
                     mode == files::DropMode::Folder ? L"移入围栏文件夹" : L"保存在桌面 · 图标显示在围栏";

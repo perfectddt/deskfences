@@ -104,11 +104,14 @@ int main() {
     if (!parent || !list) return 1;
     for (const auto* name : {L"one",L"two",L"three",L"four"}) SendMessageW(list,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(name));
     int offset = 0;
+    int drags = 0;
+    std::vector<int> dragged;
     bool passed = selection::Install(list,{
         [&offset](int index) -> RECT { return {20,10+index*45-offset,200,45+index*45-offset}; },
         []() -> RECT { return {0,0,290,220}; },
         [&offset] { return offset; },
-        [&offset](int direction) { offset += direction*45; }});
+        [&offset](int direction) { offset += direction*45; },
+        [&] { ++drags; dragged = selection::Indices(list); }});
     const auto check = [&passed](bool condition,const char* message) {
         if (!condition) { std::cerr << message << '\n'; passed=false; }
     };
@@ -141,6 +144,25 @@ int main() {
     check(offset == 45 && selection::Indices(list).size() == 4,"Marquee scrolling must preserve content-space geometry.");
     SendMessageW(list,WM_CANCELMODE,0,0);
     check(!selection::Active(list),"A page-switch chord must cancel the marquee capture.");
+
+    offset = 0;
+    selection::Choose(list,0,0);
+    selection::Choose(list,1,MK_CONTROL);
+    const auto down = [&] { SendMessageW(list,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(40,25)); };
+    const auto move = [&] { SendMessageW(list,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(80,65)); };
+    down();
+    SendMessageW(list,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(41,25));
+    check(drags == 0,"Small pointer movements must not start a file drag.");
+    move();
+    move();
+    check(drags == 1 && dragged == std::vector<int>({0,1}),"One file drag must preserve the selected group.");
+    down();
+    SendMessageW(list,WM_LBUTTONUP,0,MAKELPARAM(40,25));
+    check(selection::Indices(list) == std::vector<int>({0}),"A plain click must still select only the clicked item.");
+    down();
+    SendMessageW(list,WM_CANCELMODE,0,0);
+    move();
+    check(drags == 1,"Cancelling a file press must prevent a later drag.");
 
     const auto menu=CreatePopupMenu();
     const auto child=CreatePopupMenu();

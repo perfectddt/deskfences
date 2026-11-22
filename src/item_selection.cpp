@@ -17,7 +17,15 @@ struct State {
     POINT start{}, end{};
     int offset = 0;
     std::vector<bool> baseline;
+    int pressedItem = -1;
+    bool selectOnRelease = false;
 };
+void CancelItemPress(HWND list,State& state) {
+    if (state.pressedItem < 0) return;
+    state.pressedItem = -1;
+    state.selectOnRelease = false;
+    if (GetCapture() == list) ReleaseCapture();
+}
 void Notify(HWND list) {
     InvalidateRect(list,nullptr,FALSE);
     PostMessageW(GetParent(list),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(list),LBN_SELCHANGE),reinterpret_cast<LPARAM>(list));
@@ -109,9 +117,21 @@ LRESULT CALLBACK Proc(HWND list,UINT message,WPARAM wParam,LPARAM lParam,UINT_PT
         }
         SetFocus(list);
         if (hit >= 0) {
-            Choose(list,hit,wParam);
-            if (message == WM_LBUTTONDBLCLK)
+            if (message == WM_LBUTTONDBLCLK) {
+                CancelItemPress(list,state);
+                Choose(list,hit,wParam);
                 PostMessageW(GetParent(list),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(list),LBN_DBLCLK),reinterpret_cast<LPARAM>(list));
+            } else {
+                const bool keepGroup = state.geometry.dragItems && !(wParam & (MK_CONTROL | MK_SHIFT)) &&
+                    SendMessageW(list,LB_GETSEL,hit,0) > 0 && SendMessageW(list,LB_GETSELCOUNT,0,0) > 1;
+                if (!keepGroup) Choose(list,hit,wParam);
+                if (state.geometry.dragItems && SendMessageW(list,LB_GETSEL,hit,0) > 0) {
+                    state.pressedItem = hit;
+                    state.selectOnRelease = keepGroup;
+                    state.start = point;
+                    SetCapture(list);
+                }
+            }
         } else {
             state.control = (wParam & MK_CONTROL) != 0;
             state.additive = (wParam & MK_SHIFT) != 0;
@@ -125,6 +145,27 @@ LRESULT CALLBACK Proc(HWND list,UINT message,WPARAM wParam,LPARAM lParam,UINT_PT
             SetTimer(list,scrollTimer,40,nullptr);
             Notify(list);
         }
+        return 0;
+    }
+    if (message == WM_MOUSEMOVE && state.pressedItem >= 0 && GetCapture() == list && (wParam & MK_LBUTTON)) {
+        const UINT dpi = GetDpiForWindow(list);
+        if (std::abs(GET_X_LPARAM(lParam) - state.start.x) >= GetSystemMetricsForDpi(SM_CXDRAG,dpi) ||
+            std::abs(GET_Y_LPARAM(lParam) - state.start.y) >= GetSystemMetricsForDpi(SM_CYDRAG,dpi)) {
+            const auto dragItems = state.geometry.dragItems;
+            CancelItemPress(list,state);
+            dragItems();
+        }
+        return 0;
+    }
+    if (message == WM_LBUTTONUP && state.pressedItem >= 0) {
+        const auto item = state.pressedItem;
+        const bool select = state.selectOnRelease;
+        CancelItemPress(list,state);
+        if (select) Choose(list,item,0);
+        return 0;
+    }
+    if (message == WM_KEYDOWN && wParam == VK_ESCAPE && state.pressedItem >= 0) {
+        CancelItemPress(list,state);
         return 0;
     }
     if (message == WM_MOUSEMOVE && state.dragging) {
@@ -142,7 +183,10 @@ LRESULT CALLBACK Proc(HWND list,UINT message,WPARAM wParam,LPARAM lParam,UINT_PT
     }
     if (message == WM_LBUTTONUP && state.dragging) { End(list,state,false); return 0; }
     if (message == WM_CANCELMODE || message == WM_CAPTURECHANGED || message == LB_RESETCONTENT ||
-        message == LB_DELETESTRING || message == LB_INSERTSTRING) End(list,state,false);
+        message == LB_DELETESTRING || message == LB_INSERTSTRING) {
+        CancelItemPress(list,state);
+        End(list,state,false);
+    }
     if (message == WM_PAINT) {
         const auto result = DefSubclassProc(list,message,wParam,lParam);
         Paint(list,state);

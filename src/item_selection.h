@@ -9,6 +9,7 @@ struct Geometry {
     std::function<RECT()> viewport;
     std::function<int()> offset;
     std::function<void(int)> scroll;
+    std::function<void()> dragItems;
 };
 bool Install(HWND list, Geometry geometry);
 bool Active(HWND list);

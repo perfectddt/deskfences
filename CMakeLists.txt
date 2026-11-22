@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(DeskFences LANGUAGES CXX RC)
 
-add_executable(DeskFences WIN32 src/main.cpp src/appearance.cpp src/appearance.rc src/desktop.cpp src/desktop_catalog.cpp
+add_executable(DeskFences WIN32 src/main.cpp src/app_icon.rc src/appearance.cpp src/appearance.rc src/desktop.cpp src/desktop_catalog.cpp
     src/color_picker.cpp src/color_picker.rc
     src/desktop_monitor.cpp src/desktop_picker.cpp src/desktop_placement.cpp src/desktop_rule.cpp src/dialog_style.cpp
     src/desktop_picker.rc src/rule_store.cpp src/fence_icons.cpp src/fence_search.cpp src/layout.cpp src/peek_shortcut.cpp src/peek_shortcut.rc
@@ -11,6 +11,7 @@ add_executable(DeskFences WIN32 src/main.cpp src/appearance.cpp src/appearance.r
     src/desktop_pages.cpp src/desktop_pages.rc src/organizer.cpp src/organizer.rc
     src/appearance_templates.cpp src/appearance_templates.rc src/item_selection.cpp src/menu_style.cpp
     src/ui_theme.cpp src/ui_theme_editor.cpp src/ui_theme.rc)
+set_property(SOURCE src/app_icon.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/deskfences.ico")
 set_property(SOURCE src/plugins.rc APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/notes.ini" "${CMAKE_CURRENT_SOURCE_DIR}/plugins/fence-search.ini")
 target_include_directories(DeskFences PRIVATE $<$<COMPILE_LANGUAGE:RC>:${CMAKE_CURRENT_SOURCE_DIR}/src>)
@@ -19,6 +20,7 @@ target_compile_definitions(DeskFences PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX WINVER=0x0A00 _WIN32_WINNT=0x0A00)
 target_link_libraries(DeskFences PRIVATE user32 gdi32 dwmapi shell32 ole32 uuid comctl32 comdlg32 windowscodecs uxtheme msimg32)
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/build/settings-ui-qa.cpp")
 add_executable(Settings-UI-QA WIN32 build/settings-ui-qa.cpp src/appearance.cpp src/appearance.rc src/desktop_catalog.cpp
     src/color_picker.cpp src/color_picker.rc
     src/desktop_monitor.cpp src/desktop_picker.cpp src/desktop_placement.cpp src/desktop_rule.cpp src/dialog_style.cpp
@@ -38,6 +40,7 @@ if(MSVC)
 elseif(MINGW)
     target_compile_options(Settings-UI-QA PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>)
     target_link_options(Settings-UI-QA PRIVATE -municode -static)
+endif()
 endif()
 
 if(MSVC)
