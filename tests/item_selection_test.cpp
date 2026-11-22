@@ -106,8 +106,9 @@ int main() {
     int offset = 0;
     int drags = 0;
     std::vector<int> dragged;
+    int geometryReads = 0;
     bool passed = selection::Install(list,{
-        [&offset](int index) -> RECT { return {20,10+index*45-offset,200,45+index*45-offset}; },
+        [&offset,&geometryReads](int index) -> RECT { ++geometryReads; return {20,10+index*45-offset,200,45+index*45-offset}; },
         []() -> RECT { return {0,0,290,220}; },
         [&offset] { return offset; },
         [&offset](int direction) { offset += direction*45; },
@@ -163,6 +164,18 @@ int main() {
     SendMessageW(list,WM_CANCELMODE,0,0);
     move();
     check(drags == 1,"Cancelling a file press must prevent a later drag.");
+
+    for (int index=4; index<4096; ++index) SendMessageW(list,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"item"));
+    offset = 4000*45;
+    geometryReads = 0;
+    SendMessageW(list,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(5,5));
+    SendMessageW(list,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(210,89));
+    check(selection::Indices(list) == std::vector<int>({4000,4001}),"Marquee must find rows deep into a large list.");
+    SendMessageW(list,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(210,44));
+    check(selection::Indices(list) == std::vector<int>({4000}),"Shrinking the marquee must clear rows left behind.");
+    check(geometryReads < 100,"Three pointer events in a large list must inspect fewer than 100 item rectangles.");
+    std::cout << "4096 items, three marquee events: " << geometryReads << " rectangle queries\n";
+    SendMessageW(list,WM_LBUTTONUP,0,MAKELPARAM(210,44));
 
     const auto menu=CreatePopupMenu();
     const auto child=CreatePopupMenu();

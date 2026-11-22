@@ -439,7 +439,7 @@ bool GridView(const layout::Appearance& style) { return style.iconGrid || style.
 
 void PositionFence(Fence& fence, RECT bounds);
 void ResizeFenceChildren(Fence& fence);
-void DrawFenceItem(Fence& fence, const DRAWITEMSTRUCT& item);
+void DrawFenceItem(Fence& fence, const DRAWITEMSTRUCT& item, bool backgroundPainted = false);
 void UpdateSidePane(Fence& fence);
 void RefreshRollup(Fence& fence);
 void SortFence(Fence& fence);
@@ -468,7 +468,7 @@ void UpdateFrostTexture(Fence& fence) {
     fence.frosted = {};
     fence.frostedHeader = {};
     if (!fence.frost || !fence.frost->ready.load(std::memory_order_acquire)) return;
-    fence.frosted = fence.frost->image;
+    if (fence.appearance.material == layout::Material::Acrylic) fence.frosted = fence.frost->image;
     const COLORREF tint = fence.appearance.background == layout::systemFenceColor
         ? RGB(21, 34, 58) : fence.appearance.background;
     const COLORREF overlay = appearance::TextColor(tint) == RGB(0, 0, 0) ? RGB(255, 255, 255) : RGB(0, 0, 0);
@@ -478,7 +478,6 @@ void UpdateFrostTexture(Fence& fence) {
         const auto toned = BlendColor(softened, tint, 40);
         pixel = (std::uint32_t(GetRValue(toned)) << 16) | (std::uint32_t(GetGValue(toned)) << 8) | GetBValue(toned);
     }
-    if (fence.appearance.material != layout::Material::Acrylic) fence.frosted = {};
     if (fence.appearance.headerOpacity < 100 ||
         (fence.appearance.headerBackground == layout::systemFenceColor && !fence.frosted.pixels.empty())) {
         fence.frostedHeader = fence.frosted;
@@ -974,7 +973,7 @@ void PaintGrid(Fence& fence, HDC dc) {
         item.rcItem = grid.Item(index, fence.firstGridRow);
         if (SendMessageW(fence.list,LB_GETSEL,index,0) > 0) item.itemState |= ODS_SELECTED;
         if (caret == index && GetFocus() == fence.list) item.itemState |= ODS_FOCUS;
-        DrawFenceItem(fence, item);
+        DrawFenceItem(fence, item, true);
     }
 }
 
@@ -1602,7 +1601,7 @@ void SortFence(Fence& fence) {
     InvalidateRect(fence.list, nullptr, TRUE);
 }
 
-void DrawFenceItem(Fence& fence, const DRAWITEMSTRUCT& source) {
+void DrawFenceItem(Fence& fence, const DRAWITEMSTRUCT& source, bool backgroundPainted) {
     auto item = source;
     RECT client{};
     GetClientRect(fence.list,&client);
@@ -1611,8 +1610,10 @@ void DrawFenceItem(Fence& fence, const DRAWITEMSTRUCT& source) {
     COLORREF text = selected ? GetSysColor(COLOR_HIGHLIGHTTEXT)
         : (fence.backgroundBrush ? fence.backgroundText : GetSysColor(COLOR_WINDOWTEXT));
     const HBRUSH brush = fence.backgroundBrush ? fence.backgroundBrush : GetSysColorBrush(COLOR_WINDOW);
-    if (fence.frosted.pixels.empty()) FillRect(item.hDC, &item.rcItem, brush);
-    else PaintSurface(fence, item.hDC, fence.list, item.rcItem, fence.bodyColor);
+    if (!backgroundPainted) {
+        if (fence.frosted.pixels.empty()) FillRect(item.hDC, &item.rcItem, brush);
+        else PaintSurface(fence, item.hDC, fence.list, item.rcItem, fence.bodyColor);
+    }
     if (item.itemID == static_cast<UINT>(-1)) return;
     const auto label = ReadItem(fence.list, item.itemID);
     if (!label) return;

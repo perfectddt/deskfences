@@ -17,6 +17,7 @@ struct State {
     POINT start{}, end{};
     int offset = 0;
     std::vector<bool> baseline;
+    std::pair<int,int> previousRows{};
     int pressedItem = -1;
     bool selectOnRelease = false;
 };
@@ -35,10 +36,27 @@ RECT Rectangle(const State& state) {
     return {std::min(state.start.x,state.end.x),std::min(startY,state.end.y),
         std::max(state.start.x,state.end.x),std::max(startY,state.end.y)};
 }
+// Both views enumerate fixed-height rows in top-to-bottom order.
+std::pair<int,int> Rows(const State& state,int count,LONG top,LONG bottom) {
+    const auto boundary = [&](bool end) {
+        int low = 0, high = count;
+        while (low < high) {
+            const int mid = low + (high-low)/2;
+            const RECT item = state.geometry.item(mid);
+            if (end ? item.top < bottom : item.bottom <= top) low = mid+1;
+            else high = mid;
+        }
+        return low;
+    };
+    return {boundary(false),boundary(true)};
+}
 void Update(HWND list,State& state) {
     const auto rect = Rectangle(state);
     const int count = static_cast<int>(SendMessageW(list,LB_GETCOUNT,0,0));
-    for (int index=0; index<count; ++index) {
+    const auto rows = Rows(state,count,rect.top,rect.bottom);
+    const auto previous = std::exchange(state.previousRows,rows);
+    const int first = previous.first == previous.second ? rows.first : std::min(rows.first,previous.first);
+    for (int index=first; index<std::max(rows.second,previous.second); ++index) {
         const auto bounds = state.geometry.item(index);
         RECT intersection{};
         const bool hit = IntersectRect(&intersection,&rect,&bounds) != FALSE;
@@ -111,7 +129,8 @@ LRESULT CALLBACK Proc(HWND list,UINT message,WPARAM wParam,LPARAM lParam,UINT_PT
         if (!PtInRect(&viewport,point)) return DefSubclassProc(list,message,wParam,lParam);
         const int count = static_cast<int>(SendMessageW(list,LB_GETCOUNT,0,0));
         int hit = -1;
-        for (int index=0; index<count; ++index) {
+        const auto [first,last] = Rows(state,count,point.y,point.y+1);
+        for (int index=first; index<last; ++index) {
             const auto rect = state.geometry.item(index);
             if (PtInRect(&rect,point)) { hit=index; break; }
         }
@@ -137,8 +156,9 @@ LRESULT CALLBACK Proc(HWND list,UINT message,WPARAM wParam,LPARAM lParam,UINT_PT
             state.additive = (wParam & MK_SHIFT) != 0;
             state.start = state.end = point;
             state.offset = state.geometry.offset();
-            state.baseline.resize(count);
-            for (int index=0; index<count; ++index) state.baseline[index] = SendMessageW(list,LB_GETSEL,index,0) > 0;
+            state.previousRows = {};
+            state.baseline.assign(count,false);
+            for (const int index : Indices(list)) state.baseline[index] = true;
             if (!state.control && !state.additive) SendMessageW(list,LB_SETSEL,FALSE,-1);
             state.dragging = true;
             SetCapture(list);
