@@ -2,7 +2,7 @@
 #include "ui_theme.h"
 #include "appearance_ids.h"
 
-#include <commctrl.h>
+#include <windowsx.h>
 #include <dwmapi.h>
 #include <array>
 #include <string>
@@ -44,7 +44,7 @@ int Scaled(HWND window, int value) {
     return MulDiv(value, dpi ? static_cast<int>(dpi) : 96, 96);
 }
 
-enum class Control { Button, Combo, Slider, Frame, Edit };
+enum class Control { Button, Combo, Slider, Frame, Edit, Swatch };
 constexpr UINT_PTR childStyle = 1;
 constexpr int desktopPageDivider = 717;
 constexpr wchar_t pageKey[] = L"DeskFences.SettingsPage";
@@ -270,6 +270,17 @@ LRESULT CALLBACK Child(HWND window, UINT message, WPARAM wParam, LPARAM lParam, 
             RedrawWindow(window, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
         return DefSubclassProc(window, message, wParam, lParam);
     }
+    if (control == Control::Swatch) {
+        // Keep the static's own paint so the color map still arrives as WM_DRAWITEM.
+        // Clicks stay on this control, so also hand them to the dialog that samples them.
+        if (message == WM_LBUTTONDOWN || message == WM_MOUSEMOVE || message == WM_LBUTTONUP) {
+            const HWND owner = GetParent(window);
+            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            MapWindowPoints(window, owner, &point, 1);
+            SendMessageW(owner, message, wParam, MAKELPARAM(point.x, point.y));
+        }
+        return DefSubclassProc(window, message, wParam, lParam);
+    }
     if (message == WM_ERASEBKGND) return TRUE;
     if (message == WM_PAINT) {
         PAINTSTRUCT paint{};
@@ -322,6 +333,10 @@ BOOL CALLBACK StyleChild(HWND window, LPARAM) {
             SetWindowPos(window, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
         SetWindowSubclass(window, Child, childStyle, static_cast<DWORD_PTR>(Control::Button));
+    }
+    else if (type == L"Static" && (style & SS_TYPEMASK) == SS_OWNERDRAW && (style & SS_NOTIFY)) {
+        // Owner-drawn color maps must deliver clicks to the dialog, not swallow them.
+        SetWindowSubclass(window, Child, childStyle, static_cast<DWORD_PTR>(Control::Swatch));
     }
     else if (type == L"ComboBox" && (style & CBS_DROPDOWNLIST) == CBS_DROPDOWNLIST)
         SetWindowSubclass(window, Child, childStyle, static_cast<DWORD_PTR>(Control::Combo));
@@ -403,6 +418,8 @@ struct DialogEntry {
 };
 thread_local HWND pageHost = nullptr;
 thread_local RECT pageArea{};
+thread_local std::vector<HWND> activeDialogs;
+thread_local bool closingDialogs = false;
 constexpr wchar_t procedureKey[] = L"DeskFences.DialogProcedure";
 
 bool PrepareFramedPage(HWND window, DialogEntry& entry) {
@@ -712,6 +729,7 @@ INT_PTR CALLBACK StartDialog(HWND window, UINT message, WPARAM wParam, LPARAM lP
             EndDialog(window, IDCANCEL);
             return FALSE;
         }
+        activeDialogs.push_back(window);
         entry.font = CreateFontW(-Scaled(window,14),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
         if (entry.font) {
@@ -769,7 +787,10 @@ INT_PTR CALLBACK StartDialog(HWND window, UINT message, WPARAM wParam, LPARAM lP
         PostMessageW(entry->host, WM_CLOSE, 0, 0);
         return TRUE;
     }
-    if (message == WM_NCDESTROY) RemovePropW(window, procedureKey);
+    if (message == WM_NCDESTROY) {
+        std::erase(activeDialogs, window);
+        RemovePropW(window, procedureKey);
+    }
     return entry->procedure(window, message, wParam, lParam);
 }
 }
@@ -839,7 +860,20 @@ void RefreshTheme(HWND) {
     },0);
 }
 
+bool DialogsClosing() {
+    return closingDialogs;
+}
+
+void CloseDialogsForExit() {
+    closingDialogs = true;
+    const auto dialogs = activeDialogs;
+    for (auto it = dialogs.rbegin(); it != dialogs.rend(); ++it) {
+        if (GetPropW(*it, procedureKey)) EndDialog(*it, IDCANCEL);
+    }
+}
+
 INT_PTR ShowDialog(HINSTANCE instance, LPCWSTR resource, HWND owner, DLGPROC procedure, LPARAM data) {
+    if (closingDialogs) return IDCANCEL;
     DialogEntry entry{procedure, data};
     if (IS_INTRESOURCE(resource)) entry.resource = static_cast<UINT>(reinterpret_cast<UINT_PTR>(resource));
     if (pageHost) {

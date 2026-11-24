@@ -8,6 +8,9 @@ struct Display {
     std::uint64_t identity = 0;
     RECT work{};
     bool primary = false;
+    // Monitor pixels, not the work area. A taskbar change keeps this layout;
+    // a different resolution (including a remote session) gets its own.
+    SIZE resolution{};
 };
 
 struct Topology {

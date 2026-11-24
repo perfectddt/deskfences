@@ -1,12 +1,15 @@
 #include "settings.h"
 #include "dialog_style.h"
+#include "storage.h"
 #include "text_match.h"
 #include "ui_theme.h"
 #include <shlobj.h>
 #include <windowsx.h>
 #include <array>
 #include <algorithm>
+#include <fstream>
 #include <string>
+#include <vector>
 
 namespace settings {
 namespace {
@@ -17,7 +20,7 @@ constexpr std::array glyphs{L"\uE790",L"\uE8F1",L"\uE91B",L"\uE74C",L"\uE765",L"
 constexpr std::array keywords{
     L"外观 颜色 配色 RGB 图标大小 标题字体 字体 透明度 毛玻璃 圆角 对齐 卷起",
     L"分区规则 扩展名 正则表达式 历史规则 规则名称 重命名",
-    L"布局 快照 图片 搜索布局 恢复布局 导出配置",L"插件 便签 搜索插件",L"快捷键 热键 Peek",
+    L"布局 快照 图片 搜索布局 恢复布局 导出配置 导入配置 分辨率",L"插件 便签 搜索插件",L"快捷键 热键 Peek 开机启动 登录 自启动",
     L"桌面页面 显示器 分辨率 页面数量 切换 滚轮 鼠标 拖动",
     L"桌面整理 组合规则 满足条件 发送目标 移动文件 自动整理",L"文件显示 引用字体 实际文件 字体样式 图标染色",
     L"样式模板 保存样式 调用模板 DeskBox 初始样式",L"界面主题 设置配色 深色 浅色 明亮 石墨灰 自定义颜色"};
@@ -28,6 +31,7 @@ void Fill(HDC dc,RECT rect,COLORREF color) {
     FillRect(dc,&rect,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 }
 struct Session {
+    HINSTANCE instance = nullptr;
     Context context;
     int desired = 0;
     bool loading = false;
@@ -40,86 +44,245 @@ struct Session {
     HFONT body = nullptr;
     HFONT icons = nullptr;
 };
-int CopyConfiguration(const std::filesystem::path& source, const std::filesystem::path& destination) {
-    std::error_code error;
-    if (std::filesystem::is_regular_file(source, error)) {
-        std::filesystem::create_directories(destination.parent_path(), error);
-        std::filesystem::copy_file(source, destination, std::filesystem::copy_options::overwrite_existing, error);
-        return error ? -1 : 1;
-    }
-    if (!std::filesystem::is_directory(source, error)) return 0;
-    int copied = 0;
-    for (std::filesystem::recursive_directory_iterator item(source,
-            std::filesystem::directory_options::skip_permission_denied, error), end;
-         !error && item != end; item.increment(error)) {
-        const auto relative = std::filesystem::relative(item->path(), source, error);
-        if (error) return -1;
-        const auto target = destination / relative;
-        if (item->is_regular_file(error)) {
-            std::filesystem::create_directories(target.parent_path(), error);
-            std::filesystem::copy_file(item->path(), target, std::filesystem::copy_options::overwrite_existing, error);
-            if (error) return -1;
-            ++copied;
-        } else if (!error && item->is_directory(error) && !error) {
-            std::filesystem::create_directories(target, error);
-            if (error) return -1;
-        }
-    }
-    return error ? -1 : copied;
+struct ArchiveEntry { std::wstring name; std::vector<char> bytes; };
+constexpr std::array<std::wstring_view,9> categoryNames{
+    L"layout.bin",L"pages.bin",L"peek.bin",L"ui-theme.bin",L"rules/",
+    L"appearance-templates/",L"organizer/",L"snapshots/",L"plugins/"};
+constexpr std::array<int,9> categoryControls{621,622,623,624,625,626,627,628,629};
+bool SafeName(std::wstring_view name) {
+    return !name.empty() && name.size() <= 240 && name.front() != L'/' && name.front() != L'\\' &&
+        name.find(L':') == name.npos && name.find(L"..") == name.npos &&
+        name.find_first_of(L"*?\"<>|") == name.npos;
 }
-void ExportConfiguration(HWND owner, const std::filesystem::path& layoutFile) {
+constexpr std::array<bool,9> categoryFolder{false,false,false,false,true,true,true,true,true};
+int CategoryOf(std::wstring_view name) {
+    for (std::size_t index = 0; index < categoryNames.size(); ++index) {
+        if (categoryFolder[index]) {
+            if (name.starts_with(categoryNames[index]) && name.size() > categoryNames[index].size()) return static_cast<int>(index);
+        } else if (name == categoryNames[index]) return static_cast<int>(index);
+    }
+    return -1;
+}
+bool ReadFileBytes(const std::filesystem::path& file, std::vector<char>& bytes) {
+    std::ifstream input(file,std::ios::binary);
+    if (!input) return false;
+    input.seekg(0,std::ios::end);
+    const auto size = input.tellg();
+    if (size < 0 || size > 32 * 1024 * 1024) return false;
+    bytes.resize(static_cast<std::size_t>(size));
+    input.seekg(0);
+    return bytes.empty() || static_cast<bool>(input.read(bytes.data(),static_cast<std::streamsize>(bytes.size())));
+}
+void AddConfiguration(std::vector<ArchiveEntry>& entries, const std::filesystem::path& source, const std::wstring& name) {
     std::error_code error;
-    if (!std::filesystem::is_regular_file(layoutFile, error)) {
-        MessageBoxW(owner, L"当前没有可导出的配置。", L"导出配置", MB_ICONINFORMATION);
+    if (std::filesystem::is_regular_file(source,error)) {
+        ArchiveEntry entry{name,{}};
+        if (SafeName(entry.name) && ReadFileBytes(source,entry.bytes)) entries.push_back(std::move(entry));
         return;
     }
-    IFileOpenDialog* dialog = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
-        MessageBoxW(owner, L"无法打开文件夹选择窗口。", L"导出配置", MB_ICONWARNING);
+    if (!std::filesystem::is_directory(source,error)) return;
+    for (std::filesystem::recursive_directory_iterator item(source,std::filesystem::directory_options::skip_permission_denied,error),end;
+         !error && item != end; item.increment(error)) {
+        if (!item->is_regular_file(error) || error) continue;
+        auto relative = std::filesystem::relative(item->path(),source,error).generic_wstring();
+        if (error) return;
+        ArchiveEntry entry{name + relative,{}};
+        if (SafeName(entry.name) && ReadFileBytes(item->path(),entry.bytes)) entries.push_back(std::move(entry));
+    }
+}
+bool WriteArchive(const std::filesystem::path& file, const std::vector<ArchiveEntry>& entries) {
+    return storage::WriteAtomically(file,[&](std::ostream& output) {
+        output.write("DFCFG",5);
+        output.put(1);
+        const auto count = static_cast<std::uint32_t>(entries.size());
+        output.write(reinterpret_cast<const char*>(&count),sizeof(count));
+        for (const auto& entry : entries) {
+            const auto chars = static_cast<std::uint16_t>(entry.name.size());
+            const auto size = static_cast<std::uint32_t>(entry.bytes.size());
+            output.write(reinterpret_cast<const char*>(&chars),sizeof(chars));
+            output.write(reinterpret_cast<const char*>(entry.name.data()),chars*sizeof(wchar_t));
+            output.write(reinterpret_cast<const char*>(&size),sizeof(size));
+            if (size) output.write(entry.bytes.data(),size);
+        }
+    });
+}
+bool ReadArchive(const std::filesystem::path& file, std::vector<ArchiveEntry>& entries) {
+    std::ifstream input(file,std::ios::binary);
+    char magic[5]{};
+    char version = 0;
+    std::uint32_t count = 0;
+    if (!input.read(magic,5) || std::string_view(magic,5) != "DFCFG" || !input.get(version) || version != 1 ||
+        !input.read(reinterpret_cast<char*>(&count),sizeof(count)) || count > 10000) return false;
+    std::uint64_t total = 0;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        std::uint16_t chars = 0;
+        std::uint32_t size = 0;
+        if (!input.read(reinterpret_cast<char*>(&chars),sizeof(chars)) || !chars || chars > 240) return false;
+        std::wstring name(chars,L'\0');
+        if (!input.read(reinterpret_cast<char*>(name.data()),chars*sizeof(wchar_t))) return false;
+        if (!input.read(reinterpret_cast<char*>(&size),sizeof(size)) || size > 32 * 1024 * 1024) return false;
+        total += size;
+        if (total > 128ull * 1024 * 1024 || !SafeName(name) || CategoryOf(name) < 0) return false;
+        ArchiveEntry entry{std::move(name),std::vector<char>(size)};
+        if (size && !input.read(entry.bytes.data(),size)) return false;
+        entries.push_back(std::move(entry));
+    }
+    return input.peek() == std::char_traits<char>::eof();
+}
+struct ImportChoice { std::array<bool,9> available{}; std::array<bool,9> selected{}; bool accepted = false; };
+INT_PTR CALLBACK ImportProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        SetWindowLongPtrW(dialog,DWLP_USER,lParam);
+        const auto& choice = *reinterpret_cast<ImportChoice*>(lParam);
+        for (std::size_t index = 0; index < categoryControls.size(); ++index) {
+            EnableWindow(GetDlgItem(dialog,categoryControls[index]),choice.available[index]);
+            CheckDlgButton(dialog,categoryControls[index],choice.available[index] ? BST_CHECKED : BST_UNCHECKED);
+        }
+        SetDlgItemTextW(dialog,630,L"导入后请退出并重新打开 DeskFences。");
+        return TRUE;
+    }
+    auto* choice = reinterpret_cast<ImportChoice*>(GetWindowLongPtrW(dialog,DWLP_USER));
+    if (!choice || message != WM_COMMAND) return FALSE;
+    if (LOWORD(wParam) == 631) {
+        for (std::size_t index = 0; index < categoryControls.size(); ++index)
+            if (choice->available[index]) CheckDlgButton(dialog,categoryControls[index],BST_CHECKED);
+        return TRUE;
+    }
+    if (LOWORD(wParam) == IDOK) {
+        bool any = false;
+        for (std::size_t index = 0; index < categoryControls.size(); ++index) {
+            choice->selected[index] = choice->available[index] && IsDlgButtonChecked(dialog,categoryControls[index]) == BST_CHECKED;
+            any = any || choice->selected[index];
+        }
+        if (!any) { SetDlgItemTextW(dialog,630,L"请至少勾选一项。"); return TRUE; }
+        choice->accepted = true;
+        EndDialog(dialog,IDOK);
+        return TRUE;
+    }
+    if (LOWORD(wParam) == IDCANCEL) { EndDialog(dialog,IDCANCEL); return TRUE; }
+    return FALSE;
+}
+bool ApplyArchive(const std::filesystem::path& layoutFile, const std::vector<ArchiveEntry>& entries, const ImportChoice& choice) {
+    const auto parent = layoutFile.parent_path();
+    const auto stem = layoutFile.stem().native();
+    const std::filesystem::path folders[]{
+        {},{},{},{},
+        parent/(stem+L"-rules"),parent/(stem+L"-appearance-templates"),parent/(stem+L"-organizer"),
+        parent/(stem+L"-snapshots"),parent/(stem+L"-plugins")};
+    std::error_code error;
+    for (std::size_t index = 4; index < std::size(folders); ++index)
+        if (choice.selected[index]) std::filesystem::remove_all(folders[index],error);
+    for (const auto& entry : entries) {
+        const auto category = CategoryOf(entry.name);
+        if (category < 0 || !choice.selected[category]) continue;
+        std::filesystem::path target;
+        if (category == 0) target = layoutFile;
+        else if (category == 1) target = parent/(stem+L"-pages.bin");
+        else if (category == 2) target = parent/(stem+L"-peek.bin");
+        else if (category == 3) target = parent/(stem+L"-ui-theme.bin");
+        else {
+            auto relative = entry.name.substr(categoryNames[category].size());
+            std::replace(relative.begin(),relative.end(),L'/',L'\\');
+            target = folders[category]/relative;
+        }
+        if (!storage::WriteAtomically(target,[&](std::ostream& output) {
+            if (!entry.bytes.empty()) output.write(entry.bytes.data(),static_cast<std::streamsize>(entry.bytes.size()));
+        })) return false;
+    }
+    return true;
+}
+void ExportConfiguration(HWND owner, const std::filesystem::path& layoutFile, const std::function<bool()>& flush) {
+    if (flush && !flush()) {
+        MessageBoxW(owner,L"当前布局尚未写入，导出已取消。",L"导出配置",MB_ICONWARNING);
+        return;
+    }
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(layoutFile,error)) {
+        MessageBoxW(owner,L"当前没有可导出的配置。",L"导出配置",MB_ICONINFORMATION);
+        return;
+    }
+    const auto stem = layoutFile.stem().native();
+    const auto parent = layoutFile.parent_path();
+    std::vector<ArchiveEntry> entries;
+    AddConfiguration(entries,layoutFile,L"layout.bin");
+    AddConfiguration(entries,parent/(stem+L"-pages.bin"),L"pages.bin");
+    AddConfiguration(entries,parent/(stem+L"-peek.bin"),L"peek.bin");
+    AddConfiguration(entries,parent/(stem+L"-ui-theme.bin"),L"ui-theme.bin");
+    AddConfiguration(entries,parent/(stem+L"-rules"),L"rules/");
+    AddConfiguration(entries,parent/(stem+L"-appearance-templates"),L"appearance-templates/");
+    AddConfiguration(entries,parent/(stem+L"-organizer"),L"organizer/");
+    AddConfiguration(entries,parent/(stem+L"-snapshots"),L"snapshots/");
+    AddConfiguration(entries,parent/(stem+L"-plugins"),L"plugins/");
+    if (entries.empty()) {
+        MessageBoxW(owner,L"当前没有可导出的配置。",L"导出配置",MB_ICONINFORMATION);
+        return;
+    }
+    IFileSaveDialog* dialog = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog)))) {
+        MessageBoxW(owner,L"无法打开保存窗口。",L"导出配置",MB_ICONWARNING);
         return;
     }
     DWORD options = 0;
     dialog->GetOptions(&options);
-    dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-    dialog->SetTitle(L"选择配置导出位置");
-    dialog->SetOkButtonLabel(L"导出");
+    dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST);
+    const COMDLG_FILTERSPEC filter{L"DeskFences 配置",L"*.dfcfg"};
+    dialog->SetFileTypes(1,&filter);
+    dialog->SetDefaultExtension(L"dfcfg");
+    dialog->SetFileName(L"DeskFences.dfcfg");
+    dialog->SetTitle(L"导出配置");
     const auto shown = dialog->Show(owner);
     IShellItem* chosen = nullptr;
     PWSTR selected = nullptr;
     if (SUCCEEDED(shown)) dialog->GetResult(&chosen);
-    if (chosen) chosen->GetDisplayName(SIGDN_FILESYSPATH, &selected);
+    if (chosen) chosen->GetDisplayName(SIGDN_FILESYSPATH,&selected);
     dialog->Release();
     if (chosen) chosen->Release();
-    if (shown == HRESULT_FROM_WIN32(ERROR_CANCELLED) || !selected) {
-        CoTaskMemFree(selected);
-        return;
-    }
+    if (shown == HRESULT_FROM_WIN32(ERROR_CANCELLED) || !selected) { CoTaskMemFree(selected); return; }
     const std::filesystem::path destination(selected);
     CoTaskMemFree(selected);
-    const auto stem = layoutFile.stem().native();
-    const auto parent = layoutFile.parent_path();
-    const std::filesystem::path sources[]{
-        layoutFile,
-        parent / (stem + L"-pages.bin"),
-        parent / (stem + L"-peek.bin"),
-        parent / (stem + L"-ui-theme.bin"),
-        parent / (stem + L"-rules"),
-        parent / (stem + L"-appearance-templates"),
-        parent / (stem + L"-organizer"),
-        parent / (stem + L"-snapshots"),
-        parent / (stem + L"-plugins"),
-    };
-    int copied = 0;
-    bool failed = false;
-    for (const auto& source : sources) {
-        const auto count = CopyConfiguration(source, destination / source.filename());
-        if (count < 0) failed = true;
-        else copied += count;
+    if (!WriteArchive(destination,entries))
+        MessageBoxW(owner,L"配置文件写入失败，请检查目标位置是否可写。",L"导出配置",MB_ICONWARNING);
+    else MessageBoxW(owner,(L"配置已导出为一个文件：\n"+destination.native()+
+        L"\n\n包含当前布局、已记住的各分辨率布局、布局快照和预览图，以及围栏外观、分区规则、样式模板、整理方案、桌面页面、快捷键、界面主题和插件配置。不包含围栏中的实际文件。").c_str(),
+        L"导出配置",MB_ICONINFORMATION);
+}
+void ImportConfiguration(HINSTANCE instance, HWND owner, const std::filesystem::path& layoutFile) {
+    IFileOpenDialog* dialog = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog)))) {
+        MessageBoxW(owner,L"无法打开文件选择窗口。",L"导入配置",MB_ICONWARNING);
+        return;
     }
-    const auto summary = (failed ? L"部分配置未能导出。已完成 " : L"已导出 ") + std::to_wstring(copied) +
-        L" 个文件到：\n" + destination.native() +
-        L"\n\n包含布局、围栏外观、分区规则、样式模板、整理方案、桌面页面、快捷键、界面主题、快照和插件配置。不包含围栏中的实际文件。";
-    MessageBoxW(owner, summary.c_str(), L"导出配置", failed ? MB_ICONWARNING : MB_ICONINFORMATION);
+    DWORD options = 0;
+    dialog->GetOptions(&options);
+    dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
+    const COMDLG_FILTERSPEC filter{L"DeskFences 配置",L"*.dfcfg"};
+    dialog->SetFileTypes(1,&filter);
+    dialog->SetTitle(L"选择要导入的配置文件");
+    const auto shown = dialog->Show(owner);
+    IShellItem* chosen = nullptr;
+    PWSTR selected = nullptr;
+    if (SUCCEEDED(shown)) dialog->GetResult(&chosen);
+    if (chosen) chosen->GetDisplayName(SIGDN_FILESYSPATH,&selected);
+    dialog->Release();
+    if (chosen) chosen->Release();
+    if (shown == HRESULT_FROM_WIN32(ERROR_CANCELLED) || !selected) { CoTaskMemFree(selected); return; }
+    const std::filesystem::path source(selected);
+    CoTaskMemFree(selected);
+    std::vector<ArchiveEntry> entries;
+    if (!ReadArchive(source,entries)) {
+        MessageBoxW(owner,L"这个文件不是可用的 DeskFences 配置。",L"导入配置",MB_ICONWARNING);
+        return;
+    }
+    ImportChoice choice;
+    for (const auto& entry : entries) {
+        const auto category = CategoryOf(entry.name);
+        if (category >= 0) choice.available[category] = true;
+    }
+    ui::ShowDialog(instance,MAKEINTRESOURCEW(620),owner,ImportProc,reinterpret_cast<LPARAM>(&choice));
+    if (!choice.accepted) return;
+    if (!ApplyArchive(layoutFile,entries,choice))
+        MessageBoxW(owner,L"部分配置未能导入，请检查数据目录后重试。",L"导入配置",MB_ICONWARNING);
+    else MessageBoxW(owner,L"所选配置已导入。请退出并重新打开 DeskFences 后生效。",L"导入配置",MB_ICONINFORMATION);
 }
 bool CanLeave(HWND window) {
     const auto child = static_cast<HWND>(GetPropW(window, L"DeskFences.SettingsChild"));
@@ -154,6 +317,7 @@ INT_PTR CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
         SendDlgItemMessageW(window,602,0x1501,TRUE,reinterpret_cast<LPARAM>(L"搜索设置"));
         SendDlgItemMessageW(window,602,WM_SETFONT,reinterpret_cast<WPARAM>(session.body),TRUE);
         SendDlgItemMessageW(window,609,WM_SETFONT,reinterpret_cast<WPARAM>(session.body),TRUE);
+        SendDlgItemMessageW(window,611,WM_SETFONT,reinterpret_cast<WPARAM>(session.body),TRUE);
         PostMessageW(window,loadPage,0,0);
         SendMessageW(window,WM_SIZE,0,0);
         return TRUE;
@@ -172,11 +336,13 @@ INT_PTR CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
         MoveWindow(GetDlgItem(window,601),inset,top,width-inset*2,client.bottom-top-Scale(window,90),TRUE);
         MoveWindow(GetDlgItem(window,607),Scale(window,22),client.bottom-Scale(window,76),width-Scale(window,38),Scale(window,58),TRUE);
         ShowWindow(GetDlgItem(window,607),session->sidebarWidth < 180 ? SW_HIDE : SW_SHOWNA);
-        const int exportWidth=Scale(window,96);
-        const int exportLeft=client.right-Scale(window,56)-exportWidth;
-        const int searchWidth=std::max(100,exportLeft-width-boardMargin-Scale(window,8));
+        const int buttonWidth=Scale(window,96);
+        const int exportLeft=client.right-Scale(window,56)-buttonWidth;
+        const int importLeft=exportLeft-Scale(window,8)-buttonWidth;
+        const int searchWidth=std::max(100,importLeft-width-boardMargin-Scale(window,8));
         MoveWindow(GetDlgItem(window,602),width+boardMargin,Scale(window,10),searchWidth,Scale(window,32),TRUE);
-        MoveWindow(GetDlgItem(window,609),exportLeft,Scale(window,10),exportWidth,Scale(window,32),TRUE);
+        MoveWindow(GetDlgItem(window,611),importLeft,Scale(window,10),buttonWidth,Scale(window,32),TRUE);
+        MoveWindow(GetDlgItem(window,609),exportLeft,Scale(window,10),buttonWidth,Scale(window,32),TRUE);
         MoveWindow(GetDlgItem(window,604),client.right-Scale(window,48),Scale(window,8),Scale(window,36),Scale(window,32),TRUE);
         // 版面：相对标题下方/侧栏右侧内容区，左右边距=boardMargin，上下边距=boardMargin。
         ui::LayoutPage(window,width+boardMargin,Scale(window,114)+boardMargin);
@@ -271,7 +437,7 @@ INT_PTR CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
             SetForegroundWindow(window);
         }
         session->loading=true;
-        while (!session->closing) {
+        while (!session->closing && !ui::DialogsClosing()) {
             const int page=session->desired;
             RECT area{};
             GetWindowRect(GetDlgItem(window,601),&area);
@@ -280,7 +446,7 @@ INT_PTR CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
             area.left=Scale(window,session->sidebarWidth)+boardMargin;
             area.top=Scale(window,114)+boardMargin;
             ui::EmbedPage(window,area,[&] {session->context.open(page,window);});
-            if (!IsWindow(window)) return TRUE;
+            if (!IsWindow(window) || ui::DialogsClosing()) return TRUE;
             if (page == session->desired && !session->closing) {
                 PostMessageW(window,loadPage,0,0);
                 break;
@@ -291,7 +457,11 @@ INT_PTR CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
         return TRUE;
     }
     if (message == WM_COMMAND && LOWORD(wParam) == 609) {
-        ExportConfiguration(window, session->context.layoutFile);
+        ExportConfiguration(window, session->context.layoutFile, session->context.flush);
+        return TRUE;
+    }
+    if (message == WM_COMMAND && LOWORD(wParam) == 611) {
+        ImportConfiguration(session->instance, window, session->context.layoutFile);
         return TRUE;
     }
     if (message == WM_COMMAND && LOWORD(wParam) == 608) {
@@ -345,7 +515,7 @@ INT_PTR CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
 }
 }
 int Open(HINSTANCE instance, HWND owner, Context context) {
-    Session session{std::move(context)};
+    Session session{instance, std::move(context)};
     const auto result = static_cast<int>(ui::ShowDialog(instance,MAKEINTRESOURCEW(600),owner,Proc,reinterpret_cast<LPARAM>(&session)));
     if (session.heading) DeleteObject(session.heading);
     if (session.body) DeleteObject(session.body);

@@ -29,6 +29,7 @@ constexpr std::array extendedViewSignature{'D', 'F', 'L', 'F'};
 constexpr std::array managedSignature{'D', 'F', 'L', 'G'};
 constexpr std::array itemStyleSignature{'D', 'F', 'L', 'H'};
 constexpr std::array signature{'D', 'F', 'L', 'I'};
+constexpr std::array sessionSignature{'D', 'F', 'L', 'J'};
 constexpr std::uint32_t maxPath = 32767;
 constexpr std::uintmax_t maxFileSize = 16 * 1024 * 1024;
 constexpr std::uintmax_t placementSize = sizeof(std::uint64_t) * 2 + sizeof(RECT) + sizeof(std::uint32_t);
@@ -108,7 +109,7 @@ void WriteText(std::ostream& output, const std::wstring& text) {
 bool ReadFence(std::istream& input, FenceState& state, bool hasFolder, bool hasRule,
                bool hasTabs, bool hasTabOrder, bool hasPage, bool hasPlacements, bool hasAppearance,
                bool hasIcons, bool hasFade, bool hasMaterial, bool hasPresentation, bool hasView, bool hasExtendedView,
-               bool hasManagedFolder, bool hasItemStyles, bool hasDesktopItems) {
+               bool hasManagedFolder, bool hasItemStyles, bool hasDesktopItems, bool hasSession) {
     std::uint32_t count{};
     if (!Read(input, state.bounds) || !ValidBounds(state.bounds) ||
         !Read(input, count) || count > maxReferences) {
@@ -230,8 +231,24 @@ bool ReadFence(std::istream& input, FenceState& state, bool hasFolder, bool hasR
     } else {
         state.appearance.desktopStyle = state.appearance.managedStyle;
     }
+    if (hasSession) {
+        std::uint32_t rolled = 0, scroll = 0, window = 0;
+        if (!Read(input, rolled) || rolled > 1 || !Read(input, scroll) || scroll > maxReferences ||
+            !Read(input, window) || window > 3 || !ReadText(input, state.portalFolder, true) ||
+            (!state.portalFolder.empty() && (state.folder.empty() ||
+             !std::filesystem::path(state.portalFolder).is_absolute()))) return false;
+        state.rolledUp = rolled != 0;
+        state.scrollRow = scroll;
+        state.minimized = (window & 1) != 0;
+        state.maximized = (window & 2) != 0;
+    }
     return ValidAppearance(state.appearance);
 }
+}
+
+std::optional<State> Load(const std::filesystem::path& file) {
+    Session unused;
+    return Load(file, unused);
 }
 
 std::filesystem::path DefaultFile() {
@@ -256,19 +273,22 @@ std::filesystem::path DefaultFile() {
     return file;
 }
 
-std::optional<State> Load(const std::filesystem::path& file) {
+std::optional<State> Load(const std::filesystem::path& file, Session& session) {
+    session = {};
     std::error_code error;
     const auto size = std::filesystem::file_size(file, error);
     if (error || size > maxFileSize) {
         return std::nullopt;
     }
     std::ifstream input(file, std::ios::binary);
-    std::array<char, signature.size()> header{};
+    std::array<char, sessionSignature.size()> header{};
     if (!Read(input, header)) {
         return std::nullopt;
     }
     std::uint32_t count = 1;
-    const bool hasItemStyles = header == signature || header == itemStyleSignature;
+    const bool hasSession = header == sessionSignature;
+    const bool hasItemStyles = hasSession || header == signature || header == itemStyleSignature;
+    const bool hasDesktopItems = hasSession || header == signature;
     const bool hasManagedFolder = hasItemStyles || header == managedSignature;
     const bool hasExtendedView = hasManagedFolder || header == extendedViewSignature;
     const bool hasView = hasExtendedView || header == viewSignature;
@@ -286,6 +306,13 @@ std::optional<State> Load(const std::filesystem::path& file) {
         if (!Read(input, count) || count > maxFences || (count == 0 && !hasManagedFolder)) {
             return std::nullopt;
         }
+        if (hasSession) {
+            std::uint32_t flags = 0;
+            if (!Read(input, flags) || flags > 7) return std::nullopt;
+            session.fencesHidden = (flags & 1) != 0;
+            session.desktopMode = (flags & 2) != 0;
+            session.pinned = (flags & 4) != 0;
+        }
     } else if (header != legacySignature) {
         return std::nullopt;
     }
@@ -293,7 +320,8 @@ std::optional<State> Load(const std::filesystem::path& file) {
     for (auto& fence : state) {
         if (!ReadFence(input, fence, hasRule || header == portalSignature, hasRule,
                        hasTabs, hasOrder, hasPage, hasPlacements, hasAppearance, hasIcons,
-                       hasFade, hasMaterial, hasPresentation, hasView, hasExtendedView, hasManagedFolder, hasItemStyles, header == signature)) {
+                       hasFade, hasMaterial, hasPresentation, hasView, hasExtendedView, hasManagedFolder,
+                       hasItemStyles, hasDesktopItems, hasSession)) {
             return std::nullopt;
         }
     }
@@ -334,21 +362,29 @@ void NormalizeTabs(State& state) {
         const auto* active = selected == members.end() ? members.front() : *selected;
         const RECT bounds = active->bounds;
         const auto page = active->desktopPage;
+        const bool maximized = active->maximized;
+        const bool minimized = active->minimized;
         for (std::size_t index = 0; index < members.size(); ++index) {
             members[index]->tabOrder = static_cast<std::uint32_t>(index);
             members[index]->activeTab = members[index] == active;
             members[index]->bounds = bounds;
             members[index]->desktopPage = page;
+            members[index]->maximized = maximized;
+            members[index]->minimized = minimized;
             if (members[index] != active) members[index]->placements = active->placements;
         }
     }
 }
 
 bool Save(const std::filesystem::path& file, const State& state) {
+    return Save(file, state, {});
+}
+
+bool Save(const std::filesystem::path& file, const State& state, const Session& session) {
     if (file.empty() || state.size() > maxFences) {
         return false;
     }
-    std::uintmax_t size = signature.size() + sizeof(std::uint32_t);
+    std::uintmax_t size = sessionSignature.size() + sizeof(std::uint32_t) * 2;
     for (const auto& fence : state) {
         if (!ValidBounds(fence.bounds) || fence.paths.size() > maxReferences || fence.tabGroup > maxFences ||
             fence.tabOrder >= maxFences || fence.desktopPage >= pageCount ||
@@ -358,6 +394,9 @@ bool Save(const std::filesystem::path& file, const State& state) {
             std::any_of(fence.placements.begin(), fence.placements.end(),
                         [](const auto& placement) { return !ValidPlacement(placement); }) ||
             fence.folder.size() > maxPath || fence.folder.find(L'\0') != std::wstring::npos ||
+            fence.portalFolder.size() > maxPath || fence.portalFolder.find(L'\0') != std::wstring::npos ||
+            (!fence.portalFolder.empty() && (fence.folder.empty() ||
+             !std::filesystem::path(fence.portalFolder).is_absolute())) ||
             fence.rule.extensions.size() > desktop::ruleTextLimit ||
             fence.rule.keyword.size() > desktop::ruleTextLimit ||
             fence.rule.extensions.find(L'\0') != std::wstring::npos ||
@@ -376,6 +415,7 @@ bool Save(const std::filesystem::path& file, const State& state) {
                 std::find(fence.paths.begin(), fence.paths.end(), path) == fence.paths.end()) return false;
         }
         size += sizeof(std::uint32_t) * fence.desktopItems.size();
+        size += sizeof(std::uint32_t) * 3 + fence.portalFolder.size() * sizeof(wchar_t);
         size += sizeof(fence.bounds) + sizeof(std::uint32_t) * 9 + fence.placements.size() * placementSize +
             (fence.folder.size() + fence.rule.extensions.size() + fence.rule.keyword.size()) * sizeof(wchar_t);
         size += sizeof(std::uint32_t) * 18 + sizeof(COLORREF) * 5 +
@@ -391,9 +431,11 @@ bool Save(const std::filesystem::path& file, const State& state) {
         return false;
     }
 
-    return storage::WriteAtomically(file, [&state](std::ostream& output) {
-        output.write(signature.data(), signature.size());
+    return storage::WriteAtomically(file, [&state, session](std::ostream& output) {
+        output.write(sessionSignature.data(), sessionSignature.size());
         Write(output, static_cast<std::uint32_t>(state.size()));
+        Write(output, static_cast<std::uint32_t>((session.fencesHidden ? 1 : 0) |
+            (session.desktopMode ? 2 : 0) | (session.pinned ? 4 : 0)));
         for (const auto& fence : state) {
             Write(output, fence.bounds);
             Write(output, static_cast<std::uint32_t>(fence.paths.size()));
@@ -467,6 +509,10 @@ bool Save(const std::filesystem::path& file, const State& state) {
             }
             Write(output,static_cast<std::uint32_t>(rows.size()));
             for (const auto row : rows) Write(output,row);
+            Write(output, static_cast<std::uint32_t>(fence.rolledUp));
+            Write(output, fence.scrollRow);
+            Write(output, static_cast<std::uint32_t>((fence.minimized ? 1 : 0) | (fence.maximized ? 2 : 0)));
+            WriteText(output, fence.portalFolder);
         }
     });
 }

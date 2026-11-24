@@ -49,12 +49,20 @@ int main() {
         !std::filesystem::exists(root/L"fence"/reference.filename());
     const auto restored = files::Move(nullptr,{root/L"fence"/L"文档 (2).txt"},root);
     passed = passed && restored.complete && std::filesystem::exists(root/L"文档 (2).txt");
+    std::filesystem::create_directories(root/L"用户目录"/L"桌面"/L"围栏",error);
+    const auto nested = files::Move(nullptr,{root/L"用户目录"},root/L"用户目录"/L"桌面"/L"围栏");
+    passed = passed && !nested.complete && std::filesystem::exists(root/L"用户目录"/L"桌面");
+    const auto sibling = files::Move(nullptr,{root/L"用户目录"},root/L"另一个位置");
+    passed = passed && sibling.complete && std::filesystem::exists(root/L"另一个位置"/L"用户目录"/L"桌面") &&
+        !std::filesystem::exists(root/L"用户目录");
     if (target) target->Release();
     for (const auto& file : {reference,root/L"文档 (2).txt",root/L"fence"/moved.filename()})
         std::filesystem::remove(file,error);
     std::filesystem::remove(root/L"desktop"/droppedOnDesktop.filename(),error);
     std::filesystem::remove(root/L"desktop",error);
     std::filesystem::remove(root/L"fence",error);
+    std::filesystem::remove_all(root/L"另一个位置",error);
+    std::filesystem::remove_all(root/L"用户目录",error);
     std::filesystem::remove(root,error);
     OleUninitialize();
     if (!passed) std::cerr << "Default move, Ctrl reference, collision handling or restoration failed.\n";

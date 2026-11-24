@@ -73,7 +73,9 @@ BOOL CALLBACK AddDisplay(HMONITOR monitor, HDC, LPRECT, LPARAM context) {
     if (GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO*>(&info))) {
         const auto found = state.devices.find(info.szDevice);
         const auto identity = found == state.devices.end() ? HashName(info.szDevice) : FoldIdentities(found->second);
-        state.topology.displays.push_back({monitor, identity, info.rcWork, (info.dwFlags & MONITORINFOF_PRIMARY) != 0});
+        const SIZE resolution{info.rcMonitor.right - info.rcMonitor.left, info.rcMonitor.bottom - info.rcMonitor.top};
+        state.topology.displays.push_back({monitor, identity, info.rcWork,
+                                           (info.dwFlags & MONITORINFOF_PRIMARY) != 0, resolution});
     }
     return TRUE;
 }
@@ -121,12 +123,22 @@ Placement OnDisplay(const layout::DisplayPlacement& saved, const Display& displa
     OffsetRect(&rect, display.work.left, display.work.top);
     return {Clamp(rect, display.work), saved.page};
 }
+
+std::uint64_t Mix(std::uint64_t value, std::uint64_t extra) {
+    const auto mixed = (value ^ extra) * hashPrime;
+    return mixed ? mixed : 1;
+}
 }
 
 std::uint64_t TopologyIdentity(const std::vector<Display>& displays) {
     if (displays.empty()) return 0;
     std::vector<std::uint64_t> identities;
-    for (const auto& display : displays) identities.push_back(display.identity);
+    identities.reserve(displays.size());
+    for (const auto& display : displays) {
+        const auto width = static_cast<std::uint64_t>(static_cast<std::uint32_t>(display.resolution.cx));
+        const auto height = static_cast<std::uint64_t>(static_cast<std::uint32_t>(display.resolution.cy));
+        identities.push_back(Mix(Mix(display.identity, width), height));
+    }
     return FoldIdentities(std::move(identities));
 }
 

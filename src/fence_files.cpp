@@ -15,6 +15,17 @@ namespace {
 bool Same(const std::filesystem::path& left, const std::filesystem::path& right) {
     return CompareStringOrdinal(left.lexically_normal().c_str(),-1,right.lexically_normal().c_str(),-1,TRUE) == CSTR_EQUAL;
 }
+std::wstring TrimSeparators(std::wstring path) {
+    while (!path.empty() && (path.back() == L'\\' || path.back() == L'/')) path.pop_back();
+    return path;
+}
+bool Contains(const std::filesystem::path& parent, const std::filesystem::path& child) {
+    const auto root = TrimSeparators(parent.lexically_normal().native());
+    const auto candidate = child.lexically_normal().native();
+    return !root.empty() && candidate.size() > root.size() &&
+        (candidate[root.size()] == L'\\' || candidate[root.size()] == L'/') &&
+        CompareStringOrdinal(candidate.c_str(),static_cast<int>(root.size()),root.c_str(),-1,TRUE) == CSTR_EQUAL;
+}
 DWORD Effect(DWORD keys, DWORD allowed) {
     if (keys & MK_RBUTTON) return DROPEFFECT_NONE;
     if (ModeForKeys(keys) == DropMode::Folder) return allowed & DROPEFFECT_MOVE;
@@ -105,6 +116,7 @@ MoveResult Move(HWND owner, const Paths& sources, const std::filesystem::path& d
         operation->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR);
         for (const auto& source : sources) {
             auto target = destination/source.filename();
+            if (Contains(source,destination)) continue;
             if (Same(source,target)) { result.arrived.push_back(source); continue; }
             unsigned suffix = 2;
             while (std::filesystem::exists(target,error) || std::any_of(pending.begin(),pending.end(),

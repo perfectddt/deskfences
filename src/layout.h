@@ -97,8 +97,18 @@ struct FenceState {
     Appearance appearance;
     std::wstring managedFolder;
     std::vector<std::wstring> desktopItems;
+    bool rolledUp = false;
+    std::uint32_t scrollRow = 0;
+    std::wstring portalFolder;
+    bool maximized = false;
+    bool minimized = false;
 };
 
+struct Session {
+    bool fencesHidden = false;
+    bool desktopMode = true;
+    bool pinned = false;
+};
 using State = std::vector<FenceState>;
 inline constexpr std::size_t maxFences = 32;
 inline constexpr std::size_t maxReferences = 10000;
@@ -107,7 +117,9 @@ inline constexpr std::size_t maxDisplayProfiles = 8;
 
 std::filesystem::path DefaultFile();
 std::optional<State> Load(const std::filesystem::path& file);
+std::optional<State> Load(const std::filesystem::path& file, Session& session);
 bool Save(const std::filesystem::path& file, const State& state);
+bool Save(const std::filesystem::path& file, const State& state, const Session& session);
 void NormalizeTabs(State& state);
 Appearance DeskBoxAppearance();
 RECT FitToDisplay(RECT bounds);

@@ -190,7 +190,7 @@ INT_PTR CALLBACK PickerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
     if (message == WM_INITDIALOG) {
         auto* picker = reinterpret_cast<Picker*>(lParam);
         SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(picker));
-        for (const auto* label : {L"普通拖动 · 保存在桌面",L"Ctrl · 添加引用（保留原文件）",L"Alt · 移入围栏文件夹"})
+        for (const auto* label : {L"普通拖动 · 显示在围栏",L"Ctrl · 添加引用（保留原文件）",L"Alt · 移入围栏文件夹"})
             SendDlgItemMessageW(dialog,IDC_TRANSFER_MODE,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
         const auto mode = picker->result.mode;
         SendDlgItemMessageW(dialog,IDC_TRANSFER_MODE,CB_SETCURSEL,
@@ -333,17 +333,22 @@ INT_PTR CALLBACK PickerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
             wchar_t name[81]{};
             GetDlgItemTextW(dialog,IDC_RULE_NAME,name,81);
             if(!RememberRule(*picker,text,name)) {
-                SetDlgItemTextW(dialog,IDC_DESKTOP_STATUS,L"无法保存规则历史，请检查名称和数据目录。");
+                SetDlgItemTextW(dialog,IDC_DESKTOP_STATUS,L"无法保存规则，请检查名称和数据目录。");
                 return TRUE;
             }
-            picker->result.rule = std::move(text);
-            EndDialog(dialog, IDOK);
+            LoadHistory(dialog,*picker);
+            SetDlgItemTextW(dialog,IDC_DESKTOP_STATUS,L"规则已保存。是否自动应用在桌面整理中设置。");
         }
         return TRUE;
     }
     case IDC_RULE_DISABLE:
-        picker->result.rule = RuleText{};
-        EndDialog(dialog, IDOK);
+        SetDlgItemTextW(dialog,IDC_RULE_EXTENSIONS,L"");
+        SetDlgItemTextW(dialog,IDC_RULE_KEYWORD,L"");
+        SetDlgItemTextW(dialog,IDC_RULE_NAME,L"");
+        SetDlgItemInt(dialog,IDC_RULE_MIN_SIZE,0,FALSE);
+        SetDlgItemInt(dialog,IDC_RULE_DAYS,0,FALSE);
+        SendDlgItemMessageW(dialog,IDC_RULE_HISTORY,CB_SETCURSEL,0,0);
+        SetDlgItemTextW(dialog,IDC_DESKTOP_STATUS,L"规则输入已清空。已保存的规则仍在历史中。");
         return TRUE;
     case IDC_DESKTOP_ITEMS:
         UpdateSelection(dialog, *picker);

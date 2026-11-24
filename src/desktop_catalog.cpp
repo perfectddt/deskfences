@@ -3,6 +3,7 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <filesystem>
 
 namespace desktop {
 namespace {
@@ -25,6 +26,29 @@ std::wstring ShellName(PCIDLIST_ABSOLUTE id, SIGDN kind) {
     return SUCCEEDED(result) && value ? std::wstring(value) : std::wstring();
 }
 
+std::filesystem::path KnownFolder(REFKNOWNFOLDERID id) {
+    PWSTR value = nullptr;
+    std::filesystem::path path;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, nullptr, &value)) && value) {
+        path = std::filesystem::path(value).lexically_normal();
+    }
+    CoTaskMemFree(value);
+    return path;
+}
+
+// Explorer's desktop namespace also exposes profile, cloud, and virtual folders.
+// Only direct children of the real desktop directories appear as desktop icons.
+bool OnDesktop(const std::filesystem::path& item, const std::filesystem::path& desktop,
+               const std::filesystem::path& shared) {
+    if (!item.is_absolute()) return false;
+    const auto parent = item.lexically_normal().parent_path().native();
+    const auto matches = [&](const std::filesystem::path& folder) {
+        return !folder.empty() &&
+            CompareStringOrdinal(parent.c_str(), -1, folder.c_str(), -1, TRUE) == CSTR_EQUAL;
+    };
+    return matches(desktop) || matches(shared);
+}
+
 void ReadCatalog(Catalog& catalog) {
     IShellFolder* folder = nullptr;
     catalog.result = SHGetDesktopFolder(&folder);
@@ -38,6 +62,8 @@ void ReadCatalog(Catalog& catalog) {
         return;
     }
     std::unique_ptr<IEnumIDList, CoRelease> list(enumerator);
+    const auto userDesktop = KnownFolder(FOLDERID_Desktop);
+    const auto publicDesktop = KnownFolder(FOLDERID_PublicDesktop);
     for (std::size_t scanned = 0; ; ++scanned) {
         PITEMID_CHILD child = nullptr;
         catalog.result = list->Next(1, &child, nullptr);
@@ -58,14 +84,12 @@ void ReadCatalog(Catalog& catalog) {
                 file = !(attributes & SFGAO_FOLDER) || (attributes & SFGAO_LINK);
             }
         }
-        if (reference.empty()) {
-            reference = ShellName(child, SIGDN_DESKTOPABSOLUTEPARSING);
+        if (reference.empty() || !OnDesktop(reference, userDesktop, publicDesktop)) {
+            continue;
         }
-        if (!reference.empty()) {
-            auto name = ShellName(child, SIGDN_NORMALDISPLAY);
-            catalog.items.push_back({name.empty() ? reference : std::move(name),
-                                     std::move(reference), file});
-        }
+        auto name = ShellName(child, SIGDN_NORMALDISPLAY);
+        catalog.items.push_back({name.empty() ? reference : std::move(name),
+                                 std::move(reference), file});
     }
     std::sort(catalog.items.begin(), catalog.items.end(), [](const Item& left, const Item& right) {
         return CompareStringOrdinal(left.name.c_str(), -1, right.name.c_str(), -1, TRUE) == CSTR_LESS_THAN;

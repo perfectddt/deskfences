@@ -46,6 +46,30 @@ int main() {
     passed &= check(EqualRect(&sameScreen.bounds, &single.bounds) && sameScreen.page == 1,
                     "An unseen topology should retain an available display and its relative placement.");
 
+    desktop::Topology local{0, {{nullptr, 11, {0, 0, 1920, 1040}, true, {1920, 1080}}}};
+    desktop::Topology remote{0, {{nullptr, 11, {0, 0, 2560, 1400}, true, {2560, 1440}}}};
+    local.identity = desktop::TopologyIdentity(local.displays);
+    remote.identity = desktop::TopologyIdentity(remote.displays);
+    const desktop::Placement localPlace{{80, 40, 520, 360}, 0};
+    const desktop::Placement remotePlace{{200, 80, 1400, 900}, 3};
+    std::vector<layout::DisplayPlacement> resolutions;
+    const auto localProfile = desktop::RecordPlacement(local, localPlace);
+    const auto remoteProfile = desktop::RecordPlacement(remote, remotePlace);
+    if (!localProfile || !remoteProfile) return 1;
+    desktop::RememberPlacement(resolutions, *localProfile);
+    desktop::RememberPlacement(resolutions, *remoteProfile);
+    const auto backHome = desktop::ResolvePlacement(local, resolutions, remotePlace);
+    const auto backRemote = desktop::ResolvePlacement(remote, resolutions, localPlace);
+    auto taskbar = local;
+    taskbar.displays.front().work.bottom -= 48;
+    taskbar.identity = desktop::TopologyIdentity(taskbar.displays);
+    const auto withTaskbar = desktop::ResolvePlacement(taskbar, resolutions, remotePlace);
+    passed &= check(local.identity != remote.identity && taskbar.identity == local.identity &&
+                    EqualRect(&backHome.bounds, &localPlace.bounds) && backHome.page == 0 &&
+                    EqualRect(&backRemote.bounds, &remotePlace.bounds) && backRemote.page == 3 &&
+                    EqualRect(&withTaskbar.bounds, &localPlace.bounds) && withTaskbar.page == 0,
+                    "Each monitor resolution should keep its own fence layout.");
+
     for (std::uint64_t index = 1; index <= 10; ++index) {
         desktop::RememberPlacement(profiles, {index, 11, {0, 0, 100, 100}, 0});
     }

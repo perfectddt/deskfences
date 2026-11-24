@@ -340,5 +340,28 @@ int main() {
     }
     std::filesystem::remove(file.parent_path()/(file.stem().native()+L"-ui-theme.bin"));
     themes::Load({});
+
+    HWND settingsHost = nullptr;
+    HWND settingsPage = nullptr;
+    settings::Context exitContext;
+    exitContext.open = [&](int, HWND host) {
+        settingsHost = host;
+        ui::ShowDialog(instance, MAKEINTRESOURCEW(240), host,
+            [](HWND page, UINT message, WPARAM, LPARAM parameter) -> INT_PTR {
+                if (message != WM_INITDIALOG) return FALSE;
+                *reinterpret_cast<HWND*>(parameter) = page;
+                SetTimer(page, 1, 20, [](HWND window, UINT, UINT_PTR timer, DWORD) {
+                    KillTimer(window, timer);
+                    ui::CloseDialogsForExit();
+                });
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&settingsPage));
+    };
+    const auto exitResult = settings::Open(instance, nullptr, std::move(exitContext));
+    if (exitResult != IDCANCEL || !settingsHost || !settingsPage ||
+        IsWindow(settingsHost) || IsWindow(settingsPage)) {
+        std::cerr << "Exiting must close both the settings host and its embedded modal page.\n";
+        return 1;
+    }
     return 0;
 }

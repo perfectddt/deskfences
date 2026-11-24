@@ -4,6 +4,7 @@
 #include "storage.h"
 
 #include <array>
+#include <string>
 
 namespace peek {
 namespace {
@@ -12,6 +13,45 @@ constexpr int secondId = 126;
 constexpr UINT primaryModifiers = MOD_CONTROL | MOD_ALT;
 constexpr UINT allModifiers = primaryModifiers | MOD_SHIFT;
 constexpr DWORD signature = 0x31484B50; // PKH1
+constexpr wchar_t startupKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t startupValue[] = L"DeskFences";
+
+std::wstring StartupCommand() {
+    std::wstring path(32768, L'\0');
+    const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (!length || length >= path.size()) return {};
+    path.resize(length);
+    return L"\"" + path + L"\"";
+}
+
+bool StartupEnabled() {
+    const auto command = StartupCommand();
+    if (command.empty()) return false;
+    DWORD bytes = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, startupKey, startupValue, RRF_RT_REG_SZ, nullptr, nullptr, &bytes) != ERROR_SUCCESS ||
+        bytes < sizeof(wchar_t) || bytes > 65536) return false;
+    std::wstring stored(bytes / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(HKEY_CURRENT_USER, startupKey, startupValue, RRF_RT_REG_SZ, nullptr,
+            stored.data(), &bytes) != ERROR_SUCCESS) return false;
+    if (!stored.empty() && stored.back() == L'\0') stored.pop_back();
+    return stored == command;
+}
+
+bool SetStartup(bool enabled) {
+    if (!enabled) {
+        const auto removed = RegDeleteKeyValueW(HKEY_CURRENT_USER, startupKey, startupValue);
+        return removed == ERROR_SUCCESS || removed == ERROR_FILE_NOT_FOUND;
+    }
+    const auto command = StartupCommand();
+    if (command.empty()) return false;
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, startupKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+        return false;
+    const auto written = RegSetValueExW(key, startupValue, 0, REG_SZ,
+        reinterpret_cast<const BYTE*>(command.c_str()), static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    return written == ERROR_SUCCESS;
+}
 
 bool Valid(Shortcut shortcut) {
     if ((shortcut.modifiers & ~allModifiers) || !(shortcut.modifiers & primaryModifiers)) return false;
@@ -109,6 +149,7 @@ INT_PTR CALLBACK ShortcutProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
         for (UINT key = '0'; key <= '9'; ++key) AddKey(keys, key);
         for (UINT key = VK_F1; key <= VK_F11; ++key) AddKey(keys, key);
         ShowChoice(dialog, editor.binding.Current());
+        CheckDlgButton(dialog, IDC_STARTUP, StartupEnabled() ? BST_CHECKED : BST_UNCHECKED);
         if (!editor.binding.Registered()) {
             SetDlgItemTextW(dialog, IDC_PEEK_STATUS, L"Peek 快捷唤起组合键已被占用或不可用，请更换组合。");
         }
@@ -134,6 +175,10 @@ INT_PTR CALLBACK ShortcutProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
         const auto choice=ReadChoice(dialog);
         switch (editor->binding.Apply(choice, editor->layoutFile)) {
         case ApplyResult::Saved:
+            if (!SetStartup(IsDlgButtonChecked(dialog, IDC_STARTUP) == BST_CHECKED)) {
+                SetDlgItemTextW(dialog, IDC_PEEK_STATUS, L"快捷键已保存，但开机启动未能写入，请重试。");
+                break;
+            }
             EndDialog(dialog, IDOK);
             break;
         case ApplyResult::Invalid:

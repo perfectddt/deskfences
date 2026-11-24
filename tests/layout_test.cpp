@@ -24,7 +24,8 @@ int main() {
                                      RGB(255, 212, 102), 21, false, true, true, false, true,
                                      layout::SortBy::Modified, true, true, true, 54, RGB(22, 50, 86), L"Arial",
                                      42, 3, RGB(50, 140, 200), layout::ItemView::Details, true, true, true, true}};
-    const layout::FenceState portal{{120, 130, 500, 450}, {}, L"D:\\资料"};
+    const layout::FenceState portal{{120, 130, 500, 450}, {}, L"D:\\资料", {}, 0, false, 0, 0, {},
+                                    {}, {}, {}, false, 6, L"D:\\资料\\子目录", true, false};
     const layout::State original{first, second, portal};
     const auto check = [](bool result, const char* message) {
         if (!result) {
@@ -146,15 +147,24 @@ int main() {
         passed &= check(valid == 2, "Named and recovery snapshots should both be readable.");
         std::filesystem::remove(namedSnapshot->parent_path(), error);
     }
-    passed &= check(layout::Save(file, original), "Initial save failed.");
-    const auto saved = layout::Load(file);
-    passed &= check(saved && saved->size() == 3 &&
+    auto remembered = original;
+    remembered[0].rolledUp = true;
+    remembered[0].scrollRow = 3;
+    remembered[1].scrollRow = 4;
+    passed &= check(layout::Save(file, remembered, {true, false, true}), "Initial save failed.");
+    layout::Session session;
+    const auto saved = layout::Load(file, session);
+    passed &= check(saved && saved->size() == 3 && session.fencesHidden && !session.desktopMode && session.pinned &&
                     EqualRect(&(*saved)[0].bounds, &second.bounds) &&
                     EqualRect(&(*saved)[1].bounds, &second.bounds) &&
                     (*saved)[0].tabGroup == 7 && !(*saved)[0].activeTab &&
                     (*saved)[1].tabGroup == 7 && (*saved)[1].activeTab &&
                     (*saved)[0].tabOrder == 1 && (*saved)[1].tabOrder == 0 &&
                     (*saved)[0].desktopPage == 2 && (*saved)[1].desktopPage == 2 &&
+                    (*saved)[0].rolledUp && !(*saved)[1].rolledUp &&
+                    (*saved)[0].scrollRow == 3 && (*saved)[1].scrollRow == 4 &&
+                    (*saved)[2].portalFolder == L"D:\\资料\\子目录" && (*saved)[2].scrollRow == 6 &&
+                    (*saved)[2].maximized && !(*saved)[2].minimized &&
                     (*saved)[0].placements.size() == 1 && (*saved)[1].placements.size() == 1 &&
                     (*saved)[0].placements.front().topology == 12345 &&
                     (*saved)[0].placements.front().display == 55 &&
@@ -234,6 +244,21 @@ int main() {
     std::ifstream input(file, std::ios::binary);
     std::string bytes{std::istreambuf_iterator<char>(input), {}};
     input.close();
+    // Drop the session flags and each fence's session tail to recover the previous format.
+    if (bytes.size() > 12) bytes.erase(bytes.begin() + 8, bytes.begin() + 12);
+    bytes.resize(bytes.size() - 4 * sizeof(std::uint32_t));
+    const std::string itemStyle = std::string("DFLI") + bytes.substr(4);
+    {
+        std::ofstream legacy(file, std::ios::binary | std::ios::trunc);
+        legacy.write("DFLI", 4);
+        legacy.write(bytes.data() + 4, bytes.size() - 4);
+    }
+    const auto beforeSession = layout::Load(file);
+    passed &= check(beforeSession && beforeSession->front().paths == first.paths &&
+        !beforeSession->front().rolledUp && beforeSession->front().scrollRow == 0 &&
+        beforeSession->front().portalFolder.empty() && !beforeSession->front().maximized,
+        "DFLI profiles must keep their paths and start without saved view state.");
+    bytes = itemStyle;
     // Remove the desktop style and empty membership list to check DFLH.
     bytes.resize(bytes.size() - 6 * sizeof(std::uint32_t));
     {

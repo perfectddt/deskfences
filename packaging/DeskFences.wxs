@@ -12,7 +12,7 @@
 
   <Package Name="$(AppName)" Manufacturer="DeskFences" Language="2052"
            Version="$(ReleaseVersion)" UpgradeCode="$(UpgradeCode)" Scope="perUser">
-    <MajorUpgrade Schedule="afterInstallExecute" AllowSameVersionUpgrades="yes"
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="已安装更新版本的 [ProductName]。" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
     <Property Id="ARPNOMODIFY" Value="1" />

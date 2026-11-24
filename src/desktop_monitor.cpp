@@ -35,14 +35,15 @@ void Unwatch(Registrations& registrations) {
     }
 }
 
-bool AcknowledgeChange(WPARAM handle, LPARAM process) {
+bool AcknowledgeChange(WPARAM handle, LPARAM process, LONG* event) {
     PIDLIST_ABSOLUTE* items = nullptr;
-    LONG event = 0;
+    LONG value = 0;
     const HANDLE lock = SHChangeNotification_Lock(reinterpret_cast<HANDLE>(handle),
-        static_cast<DWORD>(process), &items, &event);
+        static_cast<DWORD>(process), &items, &value);
     if (!lock) {
         return false;
     }
+    if (event) *event = value;
     SHChangeNotification_Unlock(lock);
     return true;
 }

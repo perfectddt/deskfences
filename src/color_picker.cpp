@@ -343,8 +343,8 @@ INT_PTR CALLBACK Proc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
         else return FALSE;
         return TRUE;
     }
-    if (message == WM_LBUTTONUP || message == WM_MOUSEMOVE) {
-        if (message == WM_MOUSEMOVE && !(wParam & MK_LBUTTON)) return FALSE;
+    if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_MOUSEMOVE) {
+        if (message == WM_MOUSEMOVE && !(wParam & MK_LBUTTON) && GetCapture() != dialog) return FALSE;
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         ClientToScreen(dialog, &point);
         const auto hit = [dialog, &point](int id) {
@@ -357,23 +357,29 @@ INT_PTR CALLBACK Proc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
             return true;
         };
         RECT bounds{};
+        std::optional<COLORREF> picked;
         if (hit(basicMap)) {
             GetClientRect(GetDlgItem(dialog, basicMap), &bounds);
-            SetColor(dialog, *session, MapColor(bounds, point), true);
+            picked = MapColor(bounds, point);
         } else if (hit(basicGray)) {
             GetClientRect(GetDlgItem(dialog, basicGray), &bounds);
             const int shade = 255 - std::clamp(static_cast<int>(point.x * 255 / std::max(1L, bounds.right - 1)), 0, 255);
-            SetColor(dialog, *session, RGB(shade, shade, shade), true);
+            picked = RGB(shade, shade, shade);
         } else if (hit(hueMap)) {
             GetClientRect(GetDlgItem(dialog, hueMap), &bounds);
-            SetColor(dialog, *session, HueMapColor(bounds, point, session->color), true);
+            picked = HueMapColor(bounds, point, session->color);
         } else if (hit(hueBar)) {
             GetClientRect(GetDlgItem(dialog, hueBar), &bounds);
-            SetColor(dialog, *session, HueBarColor(bounds, point, session->color), true);
+            picked = HueBarColor(bounds, point, session->color);
         } else if (hit(wheel)) {
             GetClientRect(GetDlgItem(dialog, wheel), &bounds);
-            if (const auto color = WheelColor(bounds, point, session->color)) SetColor(dialog, *session, *color, true);
-        } else return FALSE;
+            picked = WheelColor(bounds, point, session->color);
+        }
+        if (!picked) {
+            if (message == WM_LBUTTONUP && GetCapture() == dialog) ReleaseCapture();
+            return FALSE;
+        }
+        SetColor(dialog, *session, *picked, true);
         if (message == WM_LBUTTONUP) ReleaseCapture();
         else SetCapture(dialog);
         return TRUE;

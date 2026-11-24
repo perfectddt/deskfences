@@ -138,7 +138,7 @@ DeskBox 的文件格子可以绑定现有目录，也可以使用托管目录。
 
 围栏与托盘的「布局快照」可命名保存、查看预览、恢复和删除快照。默认存放在 `%LOCALAPPDATA%\DeskFences\layout-snapshots`。恢复前先生成「恢复前」快照，并在新围栏准备完成、布局文件写入成功后替换当前窗口。写入失败时原窗口和配置保留。快照记录围栏位置、页面、标签、引用、门户绑定和自动规则，文件内容保留在原位置。
 
-多屏布局按显示器组合记录每个围栏所属屏幕、相对工作区的位置、尺寸和页面，最多保留最近八种组合。优先用 Windows 显示配置返回的显示器设备路径识别屏幕，必要时回退到系统显示设备名。屏幕断开时将围栏放回可用屏幕的工作区，接回已记录的组合后恢复原位置。分辨率或任务栏工作区临时缩小时只限制可见位置，保留原先保存的尺寸和偏移。标签组和快照共用同一套摆放记录。
+多屏布局按显示器和分辨率分别记录每个围栏所属屏幕、相对工作区的位置、尺寸和页面，最多保留最近八种「屏幕组合 + 分辨率」。优先用 Windows 显示配置返回的显示器设备路径识别屏幕，必要时回退到系统显示设备名。屏幕断开时将围栏放回可用屏幕的工作区，接回已记录的组合后恢复原位置。远程会话切换到另一种分辨率时使用该分辨率自己的布局；只是任务栏改变工作区时，不另记一套。标签组和快照共用同一套摆放记录。导出配置会先写入当前布局，并把布局快照及其预览图一并打包。
 
 围栏放在普通窗口后方，Peek 临时提到前方。悬停围栏时，左侧显示菜单，右侧显示删除围栏。标题设为左对齐、居中或右对齐时，可以分别选择永远、悬停时显示或隐藏，并自定义字号、字色、粗体和斜体。双击标题栏卷起时提供可关闭的提示。每栏可设置悬停即展开、移开后重新卷起。 [DeskBox 中文说明](https://github.com/Tianyu199509/DeskBox/blob/main/README.zh-CN.md#桌面上的-mica-与-acrylic)
 
@@ -205,7 +205,7 @@ ctest --test-dir build --output-on-failure
 
 ### x64 预览安装包
 
-`DeskFences-0.9.9-x64.msi` 为当前用户安装应用，首次安装可选择可写目录，默认是 `%LOCALAPPDATA%\Programs\DeskFences`，升级沿用已有位置。Windows 开始菜单会添加入口。MSI 内含完整程序，安装时可以离线。升级或卸载前请通过托盘退出 DeskFences。卸载入口在「设置 → 应用 → 已安装的应用」，布局、快照、Peek 快捷键和插件数据保留在 `%LOCALAPPDATA%\DeskFences`。预览包当前尚未签名。
+`DeskFences-0.10.29-x64.msi` 为当前用户安装应用，首次安装可选择可写目录，默认是 `%LOCALAPPDATA%\Programs\DeskFences`，升级沿用已有位置。Windows 开始菜单会添加入口。MSI 内含完整程序，安装时可以离线。升级或卸载前请通过托盘退出 DeskFences。卸载入口在「设置 → 应用 → 已安装的应用」，布局、快照、Peek 快捷键和插件数据保留在 `%LOCALAPPDATA%\DeskFences`。预览包当前尚未签名。
 
 更高版本覆盖安装，重复安装同一版本也会替换上一个包。低版本安装会被拦截。打包采用三段版本号。旧版本在新文件写入后移除。 [WiX 覆盖升级行为](https://docs.firegiant.com/wix/schema/wxs/majorupgrade/)
 
@@ -221,18 +221,18 @@ $env:DOTNET_ROLL_FORWARD = 'Major'
 & build/packaging/tools/wix.exe extension add WixToolset.UI.wixext/5.0.2
 $deskFencesBinary = (Resolve-Path -LiteralPath 'build/DeskFences.exe').Path
 & build/packaging/tools/wix.exe build packaging/DeskFences.wxs -arch x64 `
-    -d "AppBinary=$deskFencesBinary" -d ReleaseVersion=0.9.9 `
+    -d "AppBinary=$deskFencesBinary" -d ReleaseVersion=0.10.29 `
     -ext WixToolset.UI.wixext -culture zh-CN -pdbtype none `
-    -o build/packaging/DeskFences-0.9.9-x64.msi
+    -o build/packaging/DeskFences-0.10.29-x64.msi
 ```
 
 ### x64 绿色版
 
-`DeskFences-0.9.9-x64-portable.zip` 包含程序和同目录的 `DeskFences-Portable.txt` 标记。解压到可写目录后双击程序，布局、快照、Peek 快捷键和插件保存在该目录的 `data` 文件夹。升级绿色版时保留标记及 `data`。围栏引用和门户仍使用原文件路径。
+`DeskFences-0.10.29-x64-portable.zip` 包含程序和同目录的 `DeskFences-Portable.txt` 标记。解压到可写目录后双击程序，布局、快照、Peek 快捷键和插件保存在该目录的 `data` 文件夹。升级绿色版时保留标记及 `data`。围栏引用和门户仍使用原文件路径。
 
 ```powershell
 Compress-Archive -LiteralPath 'build/DeskFences.exe','packaging/DeskFences-Portable.txt' `
-    -DestinationPath 'build/packaging/DeskFences-0.9.9-x64-portable.zip' -Force
+    -DestinationPath 'build/packaging/DeskFences-0.10.29-x64-portable.zip' -Force
 ```
 
 ### 0.9.7 设置与规则更新
@@ -314,3 +314,9 @@ Alt + 方向键支持桌面、围栏及本软件设置窗口，鼠标位于围�
 ### 0.10.1 菜单圆角边框修复
 
 修复围栏菜单外框圆弧处的描边断裂。菜单裁剪与边框使用相同的圆角区域，重绘非客户区并在窗口尺寸、DPI 和绘制更新时补画完整描边。增加 100%、150%、200% 缩放下的边框像素连通性检查，以及真实原生菜单的边框绘制与关闭清理测试。
+
+### 0.10.29 分辨率布局与配置导出
+
+每一种屏幕组合和分辨率分别记住围栏位置和所在页面，最多保留最近八种。远程会话切换分辨率时使用该分辨率自己的布局，任务栏只改变工作区时不另记一套。
+
+导出配置前先写入当前布局。配置文件包含已记住的各分辨率布局、布局快照和预览图。导入可单独勾选「布局与围栏外观（含各分辨率）」和「布局快照（含预览图）」。围栏中的实际文件仍不打包。

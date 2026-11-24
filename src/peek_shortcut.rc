@@ -2,7 +2,7 @@
 #include <windows.h>
 #include "peek_shortcut_ids.h"
 
-IDD_PEEK_SHORTCUT DIALOGEX 0, 0, 535, 290
+IDD_PEEK_SHORTCUT DIALOGEX 0, 0, 535, 314
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Peek 快捷键"
 FONT 9, "Microsoft YaHei UI"
@@ -17,10 +17,11 @@ BEGIN
     LTEXT "主键", -1, 9, 117, 51, 12
     COMBOBOX IDC_PEEK_KEY, 70, 113, 221, 101, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     LTEXT "组合键至少包含 Ctrl 或 Alt，修改后点击应用。", -1, 9, 145, 510, 14
-    LTEXT "页面切换与鼠标手势",-1,9,173,510,14
-    LTEXT "Alt + 左右方向键、Alt + 滚轮、Ctrl + Alt + PageUp / PageDown 用于切换鼠标所在屏幕的围栏页面。左右键一起按住水平拖动也可切页。开关在“桌面页面”中设置。",-1,9,193,510,32
-    LTEXT "", IDC_PEEK_STATUS, 9, 233, 510, 32
-    PUSHBUTTON "恢复默认", IDC_PEEK_RESET, 9, 272, 72, 18
-    DEFPUSHBUTTON "应用", IDOK, 368, 272, 72, 18
-    PUSHBUTTON "取消", IDCANCEL, 450, 272, 72, 18
+    AUTOCHECKBOX "登录 Windows 时自动启动 DeskFences", IDC_STARTUP, 9, 169, 280, 16, WS_TABSTOP
+    LTEXT "页面切换与鼠标手势",-1,9,197,510,14
+    LTEXT "Alt + 左右方向键、Alt + 滚轮、Ctrl + Alt + PageUp / PageDown 用于切换鼠标所在屏幕的围栏页面。左右键一起按住水平拖动也可切页。开关在“桌面页面”中设置。",-1,9,217,510,32
+    LTEXT "", IDC_PEEK_STATUS, 9, 257, 510, 32
+    PUSHBUTTON "恢复默认", IDC_PEEK_RESET, 9, 296, 72, 18
+    DEFPUSHBUTTON "应用", IDOK, 368, 296, 72, 18
+    PUSHBUTTON "取消", IDCANCEL, 450, 296, 72, 18
 END

@@ -15,6 +15,11 @@ struct Options {
     bool chordDrag = true;
     bool reveal = true;
     std::map<std::uint64_t,unsigned> counts;
+    std::map<std::uint64_t,unsigned> active;
+    bool fencesHidden = false;
+    bool desktopMode = true;
+    bool pinned = false;
+    bool snap = true;
 };
 Options Load(const std::filesystem::path& layoutFile);
 bool Save(const std::filesystem::path& layoutFile, const Options& options);

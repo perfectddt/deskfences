@@ -102,14 +102,25 @@ Options Load(const std::filesystem::path& layoutFile) {
     std::array<unsigned,7> record{};
     std::ifstream input(File(layoutFile),std::ios::binary);
     if (!input.read(reinterpret_cast<char*>(record.data()),sizeof(record)) ||
-        (record[0] != 0x31504744 && record[0] != 0x32504744 && record[0] != 0x33504744)) return {};
+        (record[0] != 0x31504744 && record[0] != 0x32504744 && record[0] != 0x33504744 &&
+         record[0] != 0x34504744 && record[0] != 0x35504744 && record[0] != 0x36504744)) return {};
     Options options;
-    for (std::size_t index = 1; index < record.size(); ++index) if (record[index] > 1) return {};
+    for (std::size_t index = 1; index < record.size(); ++index) {
+        unsigned limit = 1;
+        if (index == 5 && record[0] == 0x35504744) limit = 7;
+        if (index == 5 && record[0] == 0x36504744) limit = 15;
+        if (record[index] > limit) return {};
+    }
     options.enabled = record[1];
     options.keyboard = record[2];
     options.wheel = record[3];
-    options.chordDrag = record[0] == 0x33504744 ? record[4] != 0 : true;
+    options.chordDrag = record[0] == 0x31504744 || record[0] == 0x32504744 || record[4] != 0;
     options.reveal = record[6];
+    const bool current = record[0] == 0x35504744 || record[0] == 0x36504744;
+    options.fencesHidden = current && (record[5] & 1) != 0;
+    options.desktopMode = !current || (record[5] & 2) != 0;
+    options.pinned = current && (record[5] & 4) != 0;
+    options.snap = record[0] != 0x36504744 || (record[5] & 8) != 0;
     if (record[0] != 0x31504744) {
         unsigned count = 0;
         if (!input.read(reinterpret_cast<char*>(&count),sizeof(count)) || count > 128) return {};
@@ -122,19 +133,39 @@ Options Load(const std::filesystem::path& layoutFile) {
             options.counts[display] = pages;
         }
     }
+    if (record[0] == 0x34504744 || record[0] == 0x35504744) {
+        unsigned activeCount = 0;
+        if (!input.read(reinterpret_cast<char*>(&activeCount),sizeof(activeCount)) || activeCount > 128) return {};
+        for (unsigned index = 0; index < activeCount; ++index) {
+            std::uint64_t display = 0;
+            unsigned page = 0;
+            if (!input.read(reinterpret_cast<char*>(&display),sizeof(display)) ||
+                !input.read(reinterpret_cast<char*>(&page),sizeof(page)) || !display ||
+                page >= layout::pageCount) return {};
+            options.active[display] = page;
+        }
+    }
     return input.peek() == std::char_traits<char>::eof() ? options : Options{};
 }
 bool Save(const std::filesystem::path& layoutFile, const Options& options) {
     if (layoutFile.empty()) return false;
     return storage::WriteAtomically(File(layoutFile),[&](std::ostream& output) {
-        const std::array<unsigned,7> record{0x33504744,options.enabled,options.keyboard,options.wheel,
-            options.chordDrag,0,options.reveal};
+        const unsigned view = (options.fencesHidden ? 1u : 0u) | (options.desktopMode ? 2u : 0u) |
+            (options.pinned ? 4u : 0u) | (options.snap ? 8u : 0u);
+        const std::array<unsigned,7> record{0x36504744,options.enabled,options.keyboard,options.wheel,
+            options.chordDrag,view,options.reveal};
         output.write(reinterpret_cast<const char*>(record.data()),sizeof(record));
         const unsigned count = static_cast<unsigned>(options.counts.size());
         output.write(reinterpret_cast<const char*>(&count),sizeof(count));
         for (const auto& [display,pages] : options.counts) {
             output.write(reinterpret_cast<const char*>(&display),sizeof(display));
             output.write(reinterpret_cast<const char*>(&pages),sizeof(pages));
+        }
+        const unsigned activeCount = static_cast<unsigned>(options.active.size());
+        output.write(reinterpret_cast<const char*>(&activeCount),sizeof(activeCount));
+        for (const auto& [display,page] : options.active) {
+            output.write(reinterpret_cast<const char*>(&display),sizeof(display));
+            output.write(reinterpret_cast<const char*>(&page),sizeof(page));
         }
     });
 }

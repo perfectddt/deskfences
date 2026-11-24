@@ -8,7 +8,7 @@ namespace desktop {
 using Registrations = std::array<ULONG, 2>;
 Registrations Watch(HWND window, UINT message);
 void Unwatch(Registrations& registrations);
-bool AcknowledgeChange(WPARAM handle, LPARAM process);
+bool AcknowledgeChange(WPARAM handle, LPARAM process, LONG* event = nullptr);
 
 class DesktopBaseline {
 public:

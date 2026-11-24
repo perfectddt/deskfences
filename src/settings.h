@@ -5,6 +5,7 @@
 namespace settings {
 struct Context {
     std::function<void(int, HWND)> open;
+    std::function<bool()> flush;
     bool rulesAvailable = true;
     std::filesystem::path layoutFile;
 };
