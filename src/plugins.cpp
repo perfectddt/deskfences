@@ -1,14 +1,22 @@
 #include "dialog_style.h"
 #include "plugins.h"
 #include "desktop_picker.h"
+#include "org_tasks.h"
 #include "plugin_store.h"
 #include "plugins_ids.h"
 #include "text_match.h"
+#include "ui_theme.h"
 
+#include <shlobj.h>
+#include <shellapi.h>
 #include <commdlg.h>
+#include <windowsx.h>
 
+#include <algorithm>
 #include <array>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace plugins {
 namespace {
@@ -29,6 +37,32 @@ struct SearchPanel {
     const SearchSource& source;
     SearchResults results;
 };
+
+struct Note {
+    wchar_t mark = L' ';
+    bool today = false;
+    std::wstring text;
+    std::wstring file;
+    std::filesystem::path path;
+};
+
+enum class NoteView { All, Today, Important, Done };
+
+struct NotesPanel {
+    const Store& store;
+    const Package& package;
+    std::vector<Note> notes;
+    std::vector<std::size_t> visible;
+    NoteView view = NoteView::All;
+    bool dirty = false;
+    bool org = false;
+    std::filesystem::path folder;
+    std::wstring filter;
+};
+
+constexpr std::array noteColors{
+    RGB(232, 84, 84), RGB(232, 168, 56), RGB(232, 208, 64), RGB(92, 184, 92),
+    RGB(56, 168, 196), RGB(92, 124, 232), RGB(156, 108, 220), RGB(92, 196, 156), RGB(220, 108, 156)};
 
 const SearchResult* SelectedResult(HWND dialog, const SearchPanel& panel) {
     const auto index = SendDlgItemMessageW(dialog, IDC_SEARCH_RESULTS, LB_GETCURSEL, 0, 0);
@@ -96,6 +130,331 @@ INT_PTR CALLBACK SearchProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
         return FALSE;
     }
     return TRUE;
+}
+
+void ShowLocations(HWND dialog, const Manager& manager) {
+    const auto config = manager.store.ConfigDirectory();
+    const auto plugins = manager.store.Root();
+    const auto notes = manager.store.NotesFile();
+    SetDlgItemTextW(dialog, IDC_PLUGIN_CONFIG, config.empty() ? L"未设置" : config.c_str());
+    SetDlgItemTextW(dialog, IDC_PLUGIN_FOLDER, plugins.empty() ? L"未设置" : plugins.c_str());
+    SetDlgItemTextW(dialog, IDC_PLUGIN_NOTES, notes.empty() ? L"未设置" : notes.c_str());
+}
+
+void OpenLocation(HWND dialog, const std::filesystem::path& path, bool selectFile) {
+    std::error_code error;
+    const auto target = selectFile && !std::filesystem::exists(path, error) ? path.parent_path() : path;
+    error.clear();
+    if (target.empty() || !std::filesystem::exists(target, error) || error) {
+        SetDlgItemTextW(dialog, IDC_PLUGIN_STATUS, L"这个位置还不存在。保存一次内容后会自动创建。");
+        return;
+    }
+    const auto argument = selectFile && std::filesystem::is_regular_file(path, error)
+        ? L"/select," + path.wstring() : target.wstring();
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(dialog, L"open", L"explorer.exe", argument.c_str(),
+                                                nullptr, SW_SHOWNORMAL)) <= 32) {
+        SetDlgItemTextW(dialog, IDC_PLUGIN_STATUS, L"无法打开这个位置。");
+    }
+}
+
+std::wstring NotesText(const std::vector<Note>& notes) {
+    std::wstring text;
+    for (const auto& note : notes) {
+        if (!text.empty()) text += L"\r\n";
+        text += note.mark;
+        if (note.today) text += L'@';
+        text += note.text;
+    }
+    return text;
+}
+
+std::vector<Note> ParseNotes(std::wstring_view stored) {
+    std::vector<Note> notes;
+    for (std::size_t line = 0; line <= stored.size();) {
+        const auto end = stored.find(L'\n', line);
+        auto row = stored.substr(line, end == stored.npos ? stored.npos : end - line);
+        if (!row.empty() && row.back() == L'\r') row.remove_suffix(1);
+        if (!row.empty()) {
+            Note note;
+            note.mark = row.front() == L'x' || row.front() == L'!' ? row.front() : L' ';
+            row.remove_prefix(1);
+            note.today = !row.empty() && row.front() == L'@';
+            if (note.today) row.remove_prefix(1);
+            note.text = std::wstring(row);
+            if (!note.text.empty()) notes.push_back(std::move(note));
+        }
+        if (end == stored.npos) break;
+        line = end + 1;
+    }
+    return notes;
+}
+
+bool NoteVisible(const Note& note, NoteView view) {
+    switch (view) {
+    case NoteView::Today: return note.today && note.mark != L'x';
+    case NoteView::Important: return note.mark == L'!';
+    case NoteView::Done: return note.mark == L'x';
+    case NoteView::All: return note.mark != L'x';
+    }
+    return false;
+}
+
+int NoteCount(const std::vector<Note>& notes, NoteView view) {
+    int count = 0;
+    for (const auto& note : notes) if (NoteVisible(note, view)) ++count;
+    return count;
+}
+
+bool SaveNotes(HWND dialog, NotesPanel& panel) {
+    if (panel.org) return true;
+    const bool saved = panel.store.SaveNotes(panel.package.id, NotesText(panel.notes));
+    SetDlgItemTextW(dialog, IDC_NOTES_STATUS, saved ? L"已保存到本机。" : L"保存失败，改动仍在窗口中。");
+    if (saved) panel.dirty = false;
+    return saved;
+}
+
+void RefreshNotes(HWND dialog, NotesPanel& panel) {
+    const auto titles = std::array{
+        std::pair{IDC_NOTES_ALL, L"全部 "},
+        std::pair{IDC_NOTES_TODAY, L"今天 "},
+        std::pair{IDC_NOTES_IMPORTANT, L"重要 "},
+        std::pair{IDC_NOTES_DONE, L"已完成 "}};
+    const auto views = std::array{NoteView::All, NoteView::Today, NoteView::Important, NoteView::Done};
+    for (std::size_t index = 0; index < titles.size(); ++index) {
+        const auto label = std::wstring(titles[index].second) + std::to_wstring(NoteCount(panel.notes, views[index]));
+        SetDlgItemTextW(dialog, titles[index].first, label.c_str());
+    }
+    panel.visible.clear();
+    const HWND list = GetDlgItem(dialog, IDC_NOTES_LIST);
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    for (std::size_t index = 0; index < panel.notes.size(); ++index) {
+        if (!NoteVisible(panel.notes[index], panel.view)) continue;
+        panel.visible.push_back(index);
+        SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(panel.notes[index].text.c_str()));
+    }
+    const bool empty = panel.visible.empty();
+    ShowWindow(list, empty ? SW_HIDE : SW_SHOW);
+    const auto* message = panel.view == NoteView::Done ? L"没有已完成的待办。" :
+        panel.view == NoteView::Today ? L"今天没有待办。" :
+        panel.view == NoteView::Important ? L"没有重要的待办。" : L"没有待办。";
+    SetDlgItemTextW(dialog, IDC_NOTES_EMPTY, empty ? message : L"");
+    ShowWindow(GetDlgItem(dialog, IDC_NOTES_EMPTY), empty ? SW_SHOW : SW_HIDE);
+    const bool done = !panel.org && std::any_of(panel.notes.begin(), panel.notes.end(),
+                                  [](const auto& note) { return note.mark == L'x'; });
+    EnableWindow(GetDlgItem(dialog, IDC_NOTES_CLEAR), done);
+    EnableWindow(GetDlgItem(dialog, IDC_NOTES_DRAFT), !panel.org);
+    SetDlgItemTextW(dialog, IDC_NOTES_DRAFT, panel.org ? L"Org 待办为只读" : L"+  添加待办");
+}
+
+void AddNote(HWND dialog, NotesPanel& panel) {
+    if (panel.org) return;
+    std::array<wchar_t, 241> text{};
+    if (!GetDlgItemTextW(dialog, IDC_NOTES_DRAFT, text.data(), static_cast<int>(text.size()))) return;
+    const auto body = text::Trim(std::wstring_view(text.data()));
+    if (body.empty()) return;
+    Note note;
+    note.today = panel.view == NoteView::Today;
+    note.mark = panel.view == NoteView::Important ? L'!' : panel.view == NoteView::Done ? L'x' : L' ';
+    note.text = std::wstring(body);
+    panel.notes.insert(panel.notes.begin(), std::move(note));
+    panel.dirty = true;
+    SetDlgItemTextW(dialog, IDC_NOTES_DRAFT, L"");
+    RefreshNotes(dialog, panel);
+    SaveNotes(dialog, panel);
+}
+
+void PaintNote(const DRAWITEMSTRUCT& item, const NotesPanel& panel) {
+    const auto& colors = themes::Colors();
+    const bool selected = item.itemState & ODS_SELECTED;
+    SetDCBrushColor(item.hDC, selected ? colors.selection : colors.canvas);
+    FillRect(item.hDC, &item.rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    if (item.itemID >= panel.visible.size()) return;
+    const auto& note = panel.notes[panel.visible[item.itemID]];
+    const int height = item.rcItem.bottom - item.rcItem.top;
+    RECT box{item.rcItem.left + 10, item.rcItem.top + (height - 14) / 2,
+             item.rcItem.left + 24, item.rcItem.top + (height - 14) / 2 + 14};
+    SelectObject(item.hDC, GetStockObject(DC_PEN));
+    SetDCPenColor(item.hDC, note.mark == L'x' ? colors.muted : colors.accent);
+    SelectObject(item.hDC, GetStockObject(HOLLOW_BRUSH));
+    RoundRect(item.hDC, box.left, box.top, box.right, box.bottom, 4, 4);
+    SetBkMode(item.hDC, TRANSPARENT);
+    const auto font = reinterpret_cast<HFONT>(SendMessageW(item.hwndItem, WM_GETFONT, 0, 0));
+    if (font) SelectObject(item.hDC, font);
+    if (note.mark == L'x') {
+        SetTextColor(item.hDC, colors.accent);
+        DrawTextW(item.hDC, L"\x2713", -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else if (note.mark == L'!') {
+        RECT star{box.right + 4, item.rcItem.top, box.right + 18, item.rcItem.bottom};
+        SetTextColor(item.hDC, RGB(232, 176, 64));
+        DrawTextW(item.hDC, L"\x2605", -1, &star, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    RECT label{box.right + (note.mark == L'!' ? 20 : 8), item.rcItem.top, item.rcItem.right - 8, item.rcItem.bottom};
+    SetTextColor(item.hDC, note.mark == L'x' ? colors.muted : colors.ink);
+    const auto caption = note.file.empty() ? note.text : note.text + L"  ·  " + note.file;
+    DrawTextW(item.hDC, caption.c_str(), -1, &label,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
+void LoadOrg(HWND dialog, NotesPanel& panel) {
+    std::array<wchar_t, MAX_PATH> folder{};
+    std::array<wchar_t, 241> filter{};
+    GetDlgItemTextW(dialog, IDC_NOTES_ORG, folder.data(), static_cast<int>(folder.size()));
+    GetDlgItemTextW(dialog, IDC_NOTES_FILTER, filter.data(), static_cast<int>(filter.size()));
+    panel.folder = text::Trim(std::wstring_view(folder.data()));
+    panel.filter = std::wstring(text::Trim(std::wstring_view(filter.data())));
+    if (panel.folder.empty()) {
+        panel.org = false;
+        const auto stored = panel.store.ReadNotes(panel.package.id);
+        panel.notes = stored ? ParseNotes(*stored) : std::vector<Note>{};
+        RefreshNotes(dialog, panel);
+        SetDlgItemTextW(dialog, IDC_NOTES_STATUS, stored ? L"显示本机待办。" : L"无法读取本机待办。");
+        return;
+    }
+    const auto result = orgtasks::ReadFolder(panel.folder, panel.filter);
+    if (result.missing) {
+        SetDlgItemTextW(dialog, IDC_NOTES_STATUS, L"找不到这个 Org 文件夹。");
+        return;
+    }
+    panel.org = true;
+    panel.notes.clear();
+    for (const auto& item : result.items) {
+        Note note;
+        note.mark = item.done ? L'x' : item.priority == L'A' || item.priority == L'a' ? L'!' : L' ';
+        note.today = item.today;
+        note.text = item.title;
+        note.file = item.file;
+        note.path = item.path;
+        panel.notes.push_back(std::move(note));
+    }
+    panel.dirty = false;
+    RefreshNotes(dialog, panel);
+    auto status = L"读取到 " + std::to_wstring(panel.notes.size()) + L" 条 Org 待办，只读。";
+    if (result.limited) status += L"结果已达到上限。";
+    SetDlgItemTextW(dialog, IDC_NOTES_STATUS, status.c_str());
+}
+
+std::optional<std::filesystem::path> BrowseOrg(HWND dialog) {
+    std::array<wchar_t, MAX_PATH> chosen{};
+    BROWSEINFOW browse{};
+    browse.hwndOwner = dialog;
+    browse.pszDisplayName = chosen.data();
+    browse.lpszTitle = L"选择存放 .org 文件的文件夹";
+    browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    const auto selected = SHBrowseForFolderW(&browse);
+    if (!selected) return std::nullopt;
+    std::array<wchar_t, MAX_PATH> path{};
+    const bool copied = SHGetPathFromIDListW(selected, path.data());
+    CoTaskMemFree(selected);
+    if (!copied) return std::nullopt;
+    return std::filesystem::path(path.data());
+}
+
+INT_PTR CALLBACK NotesProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        auto* panel = reinterpret_cast<NotesPanel*>(lParam);
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        SetWindowTextW(dialog, panel->package.name.c_str());
+        SendDlgItemMessageW(dialog, IDC_NOTES_DRAFT, EM_SETLIMITTEXT, 240, 0);
+        SendDlgItemMessageW(dialog, IDC_NOTES_ORG, EM_SETLIMITTEXT, MAX_PATH - 1, 0);
+        SendDlgItemMessageW(dialog, IDC_NOTES_FILTER, EM_SETLIMITTEXT, 240, 0);
+        SetDlgItemTextW(dialog, IDC_NOTES_DRAFT, L"+  添加待办");
+        SetDlgItemTextW(dialog, IDC_NOTES_FILTER, L"status:TODO deadline:today");
+        const auto dpi = GetDpiForWindow(dialog);
+        SendDlgItemMessageW(dialog, IDC_NOTES_LIST, LB_SETITEMHEIGHT, 0, MulDiv(28, dpi, 96));
+        RefreshNotes(dialog, *panel);
+        return TRUE;
+    }
+    auto* panel = reinterpret_cast<NotesPanel*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (!panel) return FALSE;
+    if (message == WM_MEASUREITEM) {
+        auto* item = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+        if (item && item->CtlID == IDC_NOTES_LIST) {
+            item->itemHeight = MulDiv(28, GetDpiForWindow(dialog), 96);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    if (message == WM_DRAWITEM) {
+        const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+        if (item.CtlID == IDC_NOTES_LIST) {
+            PaintNote(item, *panel);
+            return TRUE;
+        }
+        if (item.CtlID == IDC_NOTES_COLORS) {
+            const int width = item.rcItem.right - item.rcItem.left;
+            const int slot = std::max(1, width / static_cast<int>(noteColors.size()));
+            RECT block = item.rcItem;
+            for (const auto color : noteColors) {
+                block.right = std::min(item.rcItem.right, block.left + slot - 3);
+                SetDCBrushColor(item.hDC, color);
+                FillRect(item.hDC, &block, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                block.left += slot;
+            }
+            return TRUE;
+        }
+        return FALSE;
+    }
+    if (message == WM_COMMAND && LOWORD(wParam) == IDC_NOTES_DRAFT && HIWORD(wParam) == EN_SETFOCUS) {
+        std::array<wchar_t, 16> current{};
+        GetDlgItemTextW(dialog, IDC_NOTES_DRAFT, current.data(), static_cast<int>(current.size()));
+        if (current[0] == L'+') SetDlgItemTextW(dialog, IDC_NOTES_DRAFT, L"");
+        return TRUE;
+    }
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wParam) == IDCANCEL)) {
+        if (!panel->dirty || SaveNotes(dialog, *panel) ||
+            MessageBoxW(dialog, L"关闭并放弃未保存的修改？", panel->package.name.c_str(),
+                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES) {
+            EndDialog(dialog, IDCANCEL);
+        }
+        return TRUE;
+    }
+    if (message != WM_COMMAND) return FALSE;
+    const auto command = LOWORD(wParam);
+    if (command >= IDC_NOTES_ALL && command <= IDC_NOTES_DONE) {
+        panel->view = static_cast<NoteView>(command - IDC_NOTES_ALL);
+        RefreshNotes(dialog, *panel);
+        return TRUE;
+    }
+    if (command == IDC_NOTES_DRAFT) {
+        AddNote(dialog, *panel);
+        return TRUE;
+    }
+    if (command == IDC_NOTES_LIST && HIWORD(wParam) == LBN_DBLCLK) {
+        const auto row = SendDlgItemMessageW(dialog, IDC_NOTES_LIST, LB_GETCURSEL, 0, 0);
+        if (row < 0 || static_cast<std::size_t>(row) >= panel->visible.size()) return TRUE;
+        auto& note = panel->notes[panel->visible[static_cast<std::size_t>(row)]];
+        if (panel->org) {
+            if (!note.path.empty() && reinterpret_cast<INT_PTR>(ShellExecuteW(
+                    dialog, L"open", note.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+                SetDlgItemTextW(dialog, IDC_NOTES_STATUS, L"无法打开这个 Org 文件。");
+            }
+            return TRUE;
+        }
+        note.mark = note.mark == L'x' ? L' ' : L'x';
+        panel->dirty = true;
+        RefreshNotes(dialog, *panel);
+        SaveNotes(dialog, *panel);
+        return TRUE;
+    }
+    if (command == IDC_NOTES_CLEAR) {
+        if (panel->org) return TRUE;
+        const auto before = panel->notes.size();
+        std::erase_if(panel->notes, [](const auto& note) { return note.mark == L'x'; });
+        if (panel->notes.size() == before) return TRUE;
+        panel->dirty = true;
+        RefreshNotes(dialog, *panel);
+        SaveNotes(dialog, *panel);
+        return TRUE;
+    }
+    if (command == IDC_NOTES_BROWSE) {
+        if (const auto folder = BrowseOrg(dialog)) SetDlgItemTextW(dialog, IDC_NOTES_ORG, folder->c_str());
+        return TRUE;
+    }
+    if (command == IDC_NOTES_APPLY) {
+        LoadOrg(dialog, *panel);
+        return TRUE;
+    }
+    return FALSE;
 }
 
 INT_PTR CALLBACK PanelProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -216,6 +575,7 @@ INT_PTR CALLBACK ManagerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lP
     if (message == WM_INITDIALOG) {
         auto* manager = reinterpret_cast<Manager*>(lParam);
         SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(manager));
+        ShowLocations(dialog, *manager);
         Reload(dialog, *manager);
         return TRUE;
     }
@@ -251,6 +611,17 @@ INT_PTR CALLBACK ManagerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lP
                                 reinterpret_cast<LPARAM>(&panel));
                 return TRUE;
             }
+            if (plugin->id == bundledNotesId) {
+                const auto stored = manager->store.ReadNotes(plugin->id);
+                if (!stored) {
+                    SetDlgItemTextW(dialog, IDC_PLUGIN_STATUS, L"无法读取待办，原数据已保留。");
+                    return TRUE;
+                }
+                NotesPanel panel{manager->store, *plugin, ParseNotes(*stored), {}, NoteView::All, false, false, {}, {}};
+                ui::ShowDialog(manager->instance, MAKEINTRESOURCEW(IDD_NOTES), dialog, NotesProc,
+                                reinterpret_cast<LPARAM>(&panel));
+                return TRUE;
+            }
             const auto text = manager->store.ReadText(plugin->id);
             if (text) {
                 Panel panel{manager->store, *plugin, *text};
@@ -269,6 +640,15 @@ INT_PTR CALLBACK ManagerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lP
             Reload(dialog, *manager);
             SetDlgItemTextW(dialog, IDC_PLUGIN_STATUS, removed ? L"已卸载插件。" : L"无法卸载插件。");
         }
+        return TRUE;
+    case IDC_PLUGIN_OPEN_CONFIG:
+        OpenLocation(dialog, manager->store.ConfigDirectory(), false);
+        return TRUE;
+    case IDC_PLUGIN_OPEN_FOLDER:
+        OpenLocation(dialog, manager->store.Root(), false);
+        return TRUE;
+    case IDC_PLUGIN_OPEN_NOTES:
+        OpenLocation(dialog, manager->store.NotesFile(), true);
         return TRUE;
     default:
         return FALSE;

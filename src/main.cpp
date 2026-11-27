@@ -119,6 +119,7 @@ constexpr UINT_PTR desktopIconsTimer = 10;
 constexpr UINT_PTR fadeDelayTimer = 7;
 constexpr UINT_PTR fadeFrameTimer = 8;
 constexpr UINT_PTR rollupFrameTimer = 12;
+constexpr UINT_PTR headerShadeTimer = 13;
 constexpr UINT_PTR ruleDebounceTimer = 3;
 constexpr UINT_PTR ruleReadTimer = 4;
 constexpr UINT_PTR topologyTimer = 5;
@@ -197,6 +198,11 @@ struct Fence {
     int rollupFrom = 0;
     int rollupTarget = 0;
     ULONGLONG rollupStart = 0;
+    bool headerShadeAnimating = false;
+    int headerShade = 0;
+    int headerShadeFrom = 0;
+    int headerShadeTarget = 0;
+    ULONGLONG headerShadeStart = 0;
     bool rollupHintShown = false;
     bool showingRollupHint = false;
     SIZE shapeSize{};
@@ -222,6 +228,7 @@ struct Fence {
     bool titleHovered = false;
     COLORREF bodyColor = RGB(37, 44, 57);
     COLORREF headerColor = RGB(37, 44, 57);
+    COLORREF headerHoverColor = RGB(24, 28, 38);
     COLORREF headerText = RGB(247, 249, 252);
     COLORREF backgroundText = 0;
     HMONITOR frostMonitor = nullptr;
@@ -234,6 +241,9 @@ struct Fence {
     bool ownMenu = false;
     bool sizingFrame = false;
     RECT moveOrigin{};
+    POINT moveGrab{};
+    bool moveSnappedX = false;
+    bool moveSnappedY = false;
     bool movingTitle = false;
     HWND mergeTarget = nullptr;
     std::wstring mergeHint;
@@ -410,6 +420,9 @@ void SyncDesktop(Application& app, bool rediscover = false) {
         desktop::SetToolWindow(fence->window, active);
         windows[count++] = fence->window;
     }
+    // Reordering while a move loop is active redraws the window and makes it flash.
+    if (std::any_of(app.fences.begin(), app.fences.end(),
+            [](const auto& fence) { return fence->sizingFrame; })) return;
     if (active && !app.peeking && !app.fencesHidden && !app.settingsOpen && !app.appearanceOpen &&
         !app.snapshotsOpen && !app.pluginsOpen && !app.peekSettingsOpen && !app.desktopPickerOpen && !app.movingFiles) {
         POINT cursor{};
@@ -463,6 +476,46 @@ void ToggleDesktopMode(Application& app, HWND focus = nullptr) {
 
 void InvalidateHeader(const Fence& fence);
 
+void StopHeaderShade(Fence& fence) {
+    if (!fence.headerShadeAnimating) return;
+    KillTimer(fence.window, headerShadeTimer);
+    fence.headerShadeAnimating = false;
+}
+
+void AnimateHeaderShade(Fence& fence, bool darken) {
+    const int target = darken ? 100 : 0;
+    if (fence.headerShade == target && !fence.headerShadeAnimating) return;
+    fence.headerShadeFrom = fence.headerShade;
+    fence.headerShadeTarget = target;
+    fence.headerShadeStart = GetTickCount64();
+    if (fence.headerShadeFrom == target ||
+        !SetTimer(fence.window, headerShadeTimer, 16, nullptr)) {
+        StopHeaderShade(fence);
+        fence.headerShade = target;
+        InvalidateHeader(fence);
+        return;
+    }
+    fence.headerShadeAnimating = true;
+}
+
+void AdvanceHeaderShade(Fence& fence) {
+    const auto duration = std::clamp<ULONGLONG>(fence.appearance.headerHoverDuration, 40, 1000);
+    const auto elapsed = std::min<ULONGLONG>(duration, GetTickCount64() - fence.headerShadeStart);
+    const double progress = static_cast<double>(elapsed) / duration;
+    const double eased = progress * progress * (3.0 - 2.0 * progress);
+    const int shade = fence.headerShadeFrom +
+        static_cast<int>(std::lround((fence.headerShadeTarget - fence.headerShadeFrom) * eased));
+    if (elapsed >= duration) {
+        StopHeaderShade(fence);
+        fence.headerShade = fence.headerShadeTarget;
+    } else if (shade == fence.headerShade) {
+        return;
+    } else {
+        fence.headerShade = shade;
+    }
+    InvalidateHeader(fence);
+}
+
 void UpdateTitle(const Fence& fence) {
     auto caption = fence.appearance.name.empty() ? fence.title : L"DeskFences · " + fence.appearance.name;
     if (!fence.portalRoot.empty()) {
@@ -495,6 +548,20 @@ int HeaderHeight(const Fence& fence) {
 }
 
 bool Collapsed(const Fence& fence) { return fence.rolledUp && !fence.hoverExpanded; }
+
+bool HeaderAnchoredBottom(const Fence& fence) {
+    return fence.appearance.headerAtBottom && !Collapsed(fence);
+}
+
+RECT HeaderRect(const Fence& fence) {
+    RECT area{};
+    GetClientRect(fence.window, &area);
+    const LONG height = std::min<LONG>(HeaderHeight(fence), std::max(0L, area.bottom - area.top));
+    if (HeaderAnchoredBottom(fence)) area.top = area.bottom - height;
+    else area.bottom = area.top + height;
+    return area;
+}
+
 bool GridView(const layout::Appearance& style) { return style.iconGrid || style.itemView == layout::ItemView::Tiles; }
 
 void PositionFence(Fence& fence, RECT bounds);
@@ -534,10 +601,27 @@ void AnimateRollup(Fence& fence, bool expand) {
 }
 
 void AdvanceRollup(Fence& fence) {
-    constexpr ULONGLONG duration = 180;
+    const auto duration = std::clamp<ULONGLONG>(fence.appearance.rollupDuration, 40, 1000);
     const auto elapsed = std::min<ULONGLONG>(duration, GetTickCount64() - fence.rollupStart);
     const double progress = static_cast<double>(elapsed) / duration;
-    const double eased = progress * progress * (3.0 - 2.0 * progress);
+    const double remaining = 1.0 - progress;
+    double eased = progress;
+    switch (fence.appearance.rollupMotion) {
+    case layout::RollupMotion::EaseOut:
+        eased = 1.0 - remaining * remaining * remaining;
+        break;
+    case layout::RollupMotion::EaseIn:
+        eased = progress * progress * progress;
+        break;
+    case layout::RollupMotion::Smooth:
+        eased = progress * progress * (3.0 - 2.0 * progress);
+        break;
+    case layout::RollupMotion::Linear:
+        break;
+    default:
+        eased = progress * progress * (3.0 - 2.0 * progress);
+        break;
+    }
     const int height = fence.rollupFrom +
         static_cast<int>(std::lround((fence.rollupTarget - fence.rollupFrom) * eased));
     if (elapsed >= duration) {
@@ -549,9 +633,9 @@ void AdvanceRollup(Fence& fence) {
     RECT current{};
     if (!GetWindowRect(fence.window, &current)) return;
     fence.rollupHeight = height;
-    // Let Windows preserve the existing pixels, including the fixed header.
-    SetWindowPos(fence.window, nullptr, 0, 0, current.right - current.left, height,
-        SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+    const int top = fence.appearance.headerAtBottom ? current.bottom - height : current.top;
+    SetWindowPos(fence.window, nullptr, current.left, top, current.right - current.left, height,
+        SWP_NOACTIVATE | SWP_NOZORDER);
     RedrawWindow(fence.window, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
 }
 
@@ -615,15 +699,11 @@ void UpdateFrostTexture(Fence& fence) {
         const auto toned = BlendColor(softened, tint, 40);
         pixel = (std::uint32_t(GetRValue(toned)) << 16) | (std::uint32_t(GetGValue(toned)) << 8) | GetBValue(toned);
     }
-    if (fence.appearance.headerOpacity < 100 ||
-        (fence.appearance.headerBackground == layout::systemFenceColor && !fence.frosted.pixels.empty())) {
-        fence.frostedHeader = fence.frosted;
-        if (fence.frostedHeader.pixels.empty()) fence.frostedHeader = fence.frost->image;
+    if (fence.appearance.headerOpacity < 100 && fence.frost && !fence.frost->image.pixels.empty()) {
+        fence.frostedHeader = fence.frost->image;
         const auto unpack = [](std::uint32_t pixel) { return RGB((pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255); };
         for (std::size_t i = 0; i < fence.frostedHeader.pixels.size(); ++i) {
-            const auto heading = fence.appearance.headerBackground == layout::systemFenceColor && !fence.frosted.pixels.empty()
-                ? BlendColor(unpack(fence.frosted.pixels[i]), RGB(0, 0, 0), 16) : fence.headerColor;
-            const auto color = BlendColor(unpack(fence.frost->image.pixels[i]), heading, fence.appearance.headerOpacity);
+            const auto color = BlendColor(unpack(fence.frost->image.pixels[i]), fence.headerColor, fence.appearance.headerOpacity);
             fence.frostedHeader.pixels[i] = (std::uint32_t(GetRValue(color)) << 16) | (std::uint32_t(GetGValue(color)) << 8) | GetBValue(color);
         }
     }
@@ -724,11 +804,47 @@ void UpdateFenceFonts(Fence& fence) {
     update(fence.desktopFont,fence.appearance.desktopStyle);
 }
 
+void OverlayColor(HDC dc, const RECT& rect, COLORREF color, int percent) {
+    if (percent <= 0 || IsRectEmpty(&rect)) return;
+    if (percent >= 100) {
+        PaintFill(dc, rect, color);
+        return;
+    }
+    const int width = rect.right - rect.left, height = rect.bottom - rect.top;
+    const HDC memory = CreateCompatibleDC(dc);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    const HBITMAP bitmap = memory ? CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!bitmap || !bits) {
+        if (bitmap) DeleteObject(bitmap);
+        if (memory) DeleteDC(memory);
+        return;
+    }
+    const auto pixel = (std::uint32_t(GetRValue(color)) << 16) | (std::uint32_t(GetGValue(color)) << 8) | GetBValue(color);
+    std::fill_n(static_cast<std::uint32_t*>(bits), static_cast<std::size_t>(width) * height, pixel);
+    const auto previous = SelectObject(memory, bitmap);
+    const BLENDFUNCTION blend{AC_SRC_OVER, 0, static_cast<BYTE>(percent * 255 / 100), 0};
+    AlphaBlend(dc, rect.left, rect.top, width, height, memory, 0, 0, width, height, blend);
+    SelectObject(memory, previous);
+    DeleteObject(bitmap);
+    DeleteDC(memory);
+}
+
+void PaintHeaderSurface(const Fence& fence, HDC dc, HWND surface, const RECT& rect) {
+    PaintSurface(fence, dc, surface, rect, fence.headerColor, true);
+    const int amount = fence.menuOpen ? 100 : fence.headerShade;
+    if (amount > 0 && fence.headerHoverColor != fence.headerColor)
+        OverlayColor(dc, rect, fence.headerHoverColor, amount * static_cast<int>(fence.appearance.headerHoverOpacity) / 100);
+}
+
 void DrawHeader(Fence& fence, HDC dc) {
-    RECT header{};
-    GetClientRect(fence.window, &header);
-    header.bottom = std::min<LONG>(header.bottom, HeaderHeight(fence));
-    PaintSurface(fence, dc, fence.window, header, fence.headerColor, true);
+    const RECT header = HeaderRect(fence);
+    PaintHeaderSurface(fence, dc, fence.window, header);
     const int saved = SaveDC(dc);
     SelectObject(dc, fence.headingFont ? fence.headingFont : GetStockObject(DEFAULT_GUI_FONT));
     SetBkMode(dc, TRANSPARENT);
@@ -743,7 +859,7 @@ void DrawHeader(Fence& fence, HDC dc) {
         (fence.appearance.titleVisibility == layout::TitleVisibility::Hover && (fence.hovered || fence.menuOpen));
     if (showTitle || fence.saveFailed || !fence.mergeHint.empty() || !fence.dragHint.empty()) {
         const int margin = ScaleForFence(fence, 38);
-        RECT label{margin, 0, header.right - margin, header.bottom};
+        RECT label{header.left + margin, header.top, header.right - margin, header.bottom};
         const auto alignment = fence.appearance.titleAlignment;
         const UINT align = alignment == layout::TitleAlignment::Left ? DT_LEFT :
             alignment == layout::TitleAlignment::Center ? DT_CENTER : DT_RIGHT;
@@ -752,8 +868,11 @@ void DrawHeader(Fence& fence, HDC dc) {
     }
     RestoreDC(dc, saved);
     if (!Collapsed(fence) && fence.appearance.dividerWidth) {
-        RECT dividing{ScaleForFence(fence, 12), header.bottom - ScaleForFence(fence, fence.appearance.dividerWidth),
-                      header.right - ScaleForFence(fence, 12), header.bottom};
+        const int thickness = std::max(1, ScaleForFence(fence, fence.appearance.dividerWidth));
+        const int inset = ScaleForFence(fence, 12);
+        RECT dividing = fence.appearance.headerAtBottom
+            ? RECT{header.left + inset, header.top, header.right - inset, header.top + thickness}
+            : RECT{header.left + inset, header.bottom - thickness, header.right - inset, header.bottom};
         PaintFill(dc, dividing, fence.appearance.dividerColor == layout::systemFenceColor
             ? BlendColor(fence.headerColor, fence.headerText, 18) : fence.appearance.dividerColor);
     }
@@ -765,7 +884,7 @@ void PaintHeaderButton(const Fence& fence, HWND button, HDC target) {
     const auto state = SendMessageW(button, BM_GETSTATE, 0, 0);
     BufferedPaint(target, rect, [&](HDC dc) {
         const auto saved = SaveDC(dc);
-        PaintSurface(fence, dc, button, rect, fence.headerColor, true);
+        PaintHeaderSurface(fence, dc, button, rect);
         if ((state & (BST_PUSHED | BST_FOCUS)) || fence.hotHeaderButton == button) {
             SelectObject(dc, GetStockObject(DC_BRUSH));
             SelectObject(dc, GetStockObject(NULL_PEN));
@@ -848,7 +967,9 @@ LRESULT FenceHitTest(const Fence& fence, LPARAM location) {
         if (left || right) return left ? HTLEFT : HTRIGHT;
     }
     const int button = ScaleForFence(fence, 34);
-    if (point.y < HeaderHeight(fence) &&
+    const RECT header = HeaderRect(fence);
+    const bool inHeader = point.y >= header.top && point.y < header.bottom;
+    if (inHeader &&
         (!(fence.hovered || fence.menuOpen) || (point.x >= button && point.x < area.right - button))) return HTCAPTION;
     return HTCLIENT;
 }
@@ -970,10 +1091,10 @@ void UpdateFade(Fence& fence, bool immediate = false, bool hover = false) {
 }
 
 void InvalidateHeader(const Fence& fence) {
-    RECT header{};
-    GetClientRect(fence.window, &header);
-    header.bottom = std::min<LONG>(header.bottom, HeaderHeight(fence));
+    const RECT header = HeaderRect(fence);
     InvalidateRect(fence.window, &header, FALSE);
+    if (fence.more) InvalidateRect(fence.more, nullptr, FALSE);
+    if (fence.addButton) InvalidateRect(fence.addButton, nullptr, FALSE);
 }
 
 void UpdateHeaderButtonHover(Fence& fence, HWND hit) {
@@ -990,7 +1111,8 @@ void FadeMouseMove(Fence& fence, HWND from, bool nonClient) {
     if (!GetCursorPos(&cursor)) return;
     UpdateHeaderButtonHover(fence, WindowFromPoint(cursor));
     ScreenToClient(fence.window,&cursor);
-    const bool titleHovered = cursor.y >= 0 && cursor.y < HeaderHeight(fence);
+    const RECT header = HeaderRect(fence);
+    const bool titleHovered = cursor.y >= header.top && cursor.y < header.bottom;
     if (fence.titleHovered != titleHovered) {
         fence.titleHovered = titleHovered;
         UpdateTitle(fence);
@@ -999,6 +1121,7 @@ void FadeMouseMove(Fence& fence, HWND from, bool nonClient) {
         fence.hovered = true;
         ShowWindow(fence.more, SW_SHOWNA);
         ShowWindow(fence.addButton, SW_SHOWNA);
+        AnimateHeaderShade(fence, true);
         InvalidateHeader(fence);
     }
     if (Collapsed(fence) && fence.appearance.expandOnHover && !fence.showingRollupHint && !fence.sizingFrame &&
@@ -1030,6 +1153,7 @@ void ResetPointer(Fence& fence) {
         fence.hovered = false;
         ShowWindow(fence.more, SW_HIDE);
         ShowWindow(fence.addButton, SW_HIDE);
+        if (!fence.menuOpen) AnimateHeaderShade(fence, false);
         InvalidateHeader(fence);
     }
     if (fence.hoverExpanded || fence.rollupAnimating) {
@@ -1414,14 +1538,16 @@ bool ApplyFenceAppearance(Fence& fence, const layout::Appearance& style) {
     }
     const COLORREF body = highContrast ? GetSysColor(COLOR_WINDOW) :
         custom ? style.background : glass ? RGB(0, 0, 0) : RGB(34, 41, 54);
-    const auto heading = highContrast ? body : style.headerBackground != layout::systemFenceColor
-        ? style.headerBackground : BlendColor(body, RGB(0, 0, 0), 16);
+    const COLORREF heading = highContrast ? body : style.headerBackground != layout::systemFenceColor
+        ? style.headerBackground : body;
     HBRUSH brush = CreateSolidBrush(body);
     if (!brush) return false;
     if (fence.backgroundBrush) DeleteObject(fence.backgroundBrush);
     fence.backgroundBrush = brush;
     fence.bodyColor = body;
     fence.headerColor = heading;
+    fence.headerHoverColor = highContrast || style.headerHoverBackground == layout::systemFenceColor
+        ? heading : style.headerHoverBackground;
     fence.backgroundText = highContrast ? GetSysColor(COLOR_WINDOWTEXT) : appearance::TextColor(body);
     fence.headerText = highContrast ? fence.backgroundText : appearance::TextColor(heading);
     StopFade(fence);
@@ -1430,6 +1556,10 @@ bool ApplyFenceAppearance(Fence& fence, const layout::Appearance& style) {
     fence.useWallpaper = !highContrast && (style.material == layout::Material::Acrylic || style.headerOpacity < 100);
     UpdateBackdrop(fence, true);
     if (!style.expandOnHover) fence.hoverExpanded = false;
+    if (!fence.hovered && !fence.menuOpen && fence.headerShade) {
+        StopHeaderShade(fence);
+        fence.headerShade = 0;
+    }
     UpdateFenceFonts(fence);
     fence.fade.current = fence.fade.target = style.opacity;
     TrackFadeChild(fence, fence.list);
@@ -2005,9 +2135,11 @@ bool ChangeItemView(Fence& fence, const layout::Appearance& style) {
 
 void PositionFence(Fence& fence, RECT bounds) {
     bounds = layout::FitToDisplay(bounds);
+    const int full = std::max(1L, bounds.bottom - bounds.top);
     const int height = fence.rollupAnimating ? fence.rollupHeight :
-        Collapsed(fence) ? HeaderHeight(fence) : bounds.bottom - bounds.top;
-    SetWindowPos(fence.window, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
+        Collapsed(fence) ? HeaderHeight(fence) : full;
+    const int top = fence.appearance.headerAtBottom && height < full ? bounds.bottom - height : bounds.top;
+    SetWindowPos(fence.window, nullptr, bounds.left, top, bounds.right - bounds.left,
                  height, SWP_NOACTIVATE | SWP_NOZORDER);
 }
 
@@ -2056,9 +2188,11 @@ void ResizeFenceChildren(Fence& fence) {
     GetClientRect(fence.window, &area);
     UpdateShape(fence, area);
     const int header = HeaderHeight(fence);
+    const bool bottom = HeaderAnchoredBottom(fence);
     const int inset = ScaleForFence(fence, 8);
     const int control = ScaleForFence(fence, 24);
-    const int controlTop = (header - control) / 2;
+    const int headerTop = bottom ? std::max(0, static_cast<int>(area.bottom) - header) : 0;
+    const int controlTop = headerTop + (header - control) / 2;
     const auto positionButton = [&](HWND button, int left) {
         RECT current{};
         if (!GetWindowRect(button, &current)) return;
@@ -2068,7 +2202,8 @@ void ResizeFenceChildren(Fence& fence) {
     };
     positionButton(fence.more, inset);
     positionButton(fence.addButton, area.right - inset - control);
-    int strip = header + inset;
+    int strip = bottom ? inset : header + inset;
+    const int contentBottom = bottom ? headerTop - inset : area.bottom - inset;
     if (fence.tabs && !Collapsed(fence) && !fence.rollupAnimating) {
         RECT tab{};
         const int height = TabCtrl_GetItemRect(fence.tabs, 0, &tab) ? tab.bottom + 2 : ScaleForFence(fence, 25);
@@ -2082,7 +2217,7 @@ void ResizeFenceChildren(Fence& fence) {
         && width >= ScaleForFence(fence, 185)) {
         const auto paneWidth = std::min<LONG>(width * 43 / 100, ScaleForFence(fence, 230));
         width -= paneWidth + inset;
-        fence.sidePane = {width + 2 * inset, strip, area.right - inset, area.bottom - inset};
+        fence.sidePane = {width + 2 * inset, strip, area.right - inset, contentBottom};
     }
     if (!Collapsed(fence) && !fence.appearance.hideItems && fence.appearance.itemView == layout::ItemView::Details
         && width > ScaleForFence(fence, 235)) {
@@ -2090,7 +2225,7 @@ void ResizeFenceChildren(Fence& fence) {
         strip = fence.detailsHeader.bottom;
     }
     MoveWindow(fence.list, inset, strip, width,
-               std::max(0L, area.bottom - strip - inset), TRUE);
+               std::max(0, contentBottom - strip), TRUE);
 }
 
 void RefreshRollup(Fence& fence) {
@@ -4012,9 +4147,10 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         if (fence->appearance.fadeWhenIdle) PostMessageW(window, fadeRecheck, 0, 0);
         return 0;
     case WM_MOVE:
-        if (fence->useWallpaper) {
+        // The move loop copies the existing pixels. Erasing on every step flashes.
+        if (fence->useWallpaper && !fence->sizingFrame) {
             UpdateBackdrop(*fence);
-            RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+            RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
         }
         return 0;
     case backdropReady:
@@ -4071,6 +4207,8 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
     case WM_ENTERMENULOOP:
     case WM_EXITMENULOOP:
         fence->menuOpen = message == WM_ENTERMENULOOP;
+        if (fence->menuOpen) AnimateHeaderShade(*fence, true);
+        else if (!fence->hovered) AnimateHeaderShade(*fence, false);
         if (!fence->menuOpen) PostMessageW(window, pointerRecheck, 0, 0);
         UpdateFade(*fence);
         break;
@@ -4109,7 +4247,9 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         const HDC dc = BeginPaint(window, &paint);
         BufferedPaint(dc, paint.rcPaint, [&](HDC memory) {
         PaintSurface(*fence, memory, window, paint.rcPaint, fence->bodyColor);
-        if (paint.rcPaint.top < HeaderHeight(*fence)) DrawHeader(*fence, memory);
+        const RECT header = HeaderRect(*fence);
+        RECT overlap{};
+        if (IntersectRect(&overlap, &paint.rcPaint, &header)) DrawHeader(*fence, memory);
         DrawSidePane(*fence, memory);
         if (!IsRectEmpty(&fence->detailsHeader)) {
             const auto& header = fence->detailsHeader;
@@ -4298,36 +4438,51 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         }
         if (fence->appearance.fadeWhenIdle) PostMessageW(window, fadeRecheck, 0, 0);
         break;
-    case WM_ENTERSIZEMOVE:
+    case WM_ENTERSIZEMOVE: {
         fence->sizingFrame = true;
         UpdateFade(*fence);
         GetWindowRect(window, &fence->moveOrigin);
+        POINT cursor{};
+        if (GetCursorPos(&cursor)) fence->moveGrab = {cursor.x - fence->moveOrigin.left, cursor.y - fence->moveOrigin.top};
+        fence->moveSnappedX = fence->moveSnappedY = false;
         fence->movingTitle = false;
         PreviewMerge(*fence, nullptr);
         return 0;
+    }
     case WM_MOVING: {
         fence->movingTitle = true;
         if (auto* bounds = reinterpret_cast<RECT*>(lParam)) {
+            POINT cursor{};
+            if (GetCursorPos(&cursor)) {
+                const LONG width = bounds->right - bounds->left;
+                const LONG height = bounds->bottom - bounds->top;
+                bounds->left = cursor.x - fence->moveGrab.x;
+                bounds->top = cursor.y - fence->moveGrab.y;
+                bounds->right = bounds->left + width;
+                bounds->bottom = bounds->top + height;
+            }
             if (fence->app.snap && !(GetAsyncKeyState(VK_CONTROL) & 0x8000)) {
                 const int threshold = std::max(8, MulDiv(12, GetDpiForWindow(window), 96));
+                const int releaseX = fence->moveSnappedX ? threshold + 8 : threshold;
+                const int releaseY = fence->moveSnappedY ? threshold + 8 : threshold;
                 MONITORINFO info{};
                 info.cbSize = sizeof(info);
                 if (GetMonitorInfoW(MonitorFromRect(bounds, MONITOR_DEFAULTTONEAREST), &info)) {
                     LONG bestX = 0, bestY = 0;
-                    int bestAbsX = threshold + 1, bestAbsY = threshold + 1;
-                    const auto consider = [&](LONG delta, LONG& best, int& bestAbs) {
+                    int bestAbsX = releaseX + 1, bestAbsY = releaseY + 1;
+                    const auto consider = [&](LONG delta, LONG& best, int& bestAbs, int release) {
                         const int magnitude = std::abs(static_cast<int>(delta));
-                        if (magnitude <= threshold && magnitude < bestAbs) { bestAbs = magnitude; best = delta; }
+                        if (magnitude <= release && magnitude < bestAbs) { bestAbs = magnitude; best = delta; }
                     };
                     const auto considerRect = [&](const RECT& target) {
-                        consider(target.left - bounds->left, bestX, bestAbsX);
-                        consider(target.right - bounds->right, bestX, bestAbsX);
-                        consider(target.right - bounds->left, bestX, bestAbsX);
-                        consider(target.left - bounds->right, bestX, bestAbsX);
-                        consider(target.top - bounds->top, bestY, bestAbsY);
-                        consider(target.bottom - bounds->bottom, bestY, bestAbsY);
-                        consider(target.bottom - bounds->top, bestY, bestAbsY);
-                        consider(target.top - bounds->bottom, bestY, bestAbsY);
+                        consider(target.left - bounds->left, bestX, bestAbsX, releaseX);
+                        consider(target.right - bounds->right, bestX, bestAbsX, releaseX);
+                        consider(target.right - bounds->left, bestX, bestAbsX, releaseX);
+                        consider(target.left - bounds->right, bestX, bestAbsX, releaseX);
+                        consider(target.top - bounds->top, bestY, bestAbsY, releaseY);
+                        consider(target.bottom - bounds->bottom, bestY, bestAbsY, releaseY);
+                        consider(target.bottom - bounds->top, bestY, bestAbsY, releaseY);
+                        consider(target.top - bounds->bottom, bestY, bestAbsY, releaseY);
                     };
                     considerRect(info.rcWork);
                     for (const auto& other : fence->app.fences) {
@@ -4335,9 +4490,15 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
                         if (other.get() != fence && IsWindowVisible(other->window) && GetWindowRect(other->window, &otherBounds))
                             considerRect(otherBounds);
                     }
-                    if (bestAbsX <= threshold) { bounds->left += bestX; bounds->right += bestX; }
-                    if (bestAbsY <= threshold) { bounds->top += bestY; bounds->bottom += bestY; }
+                    fence->moveSnappedX = bestAbsX <= releaseX;
+                    fence->moveSnappedY = bestAbsY <= releaseY;
+                    if (fence->moveSnappedX) { bounds->left += bestX; bounds->right += bestX; }
+                    if (fence->moveSnappedY) { bounds->top += bestY; bounds->bottom += bestY; }
+                } else {
+                    fence->moveSnappedX = fence->moveSnappedY = false;
                 }
+            } else {
+                fence->moveSnappedX = fence->moveSnappedY = false;
             }
         }
         PreviewMerge(*fence, MergeTargetAtCursor(*fence));
@@ -4378,6 +4539,10 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
                 SharePlacement(*fence);
                 SaveChanges(*fence);
             }
+        }
+        if (fence->useWallpaper) {
+            UpdateBackdrop(*fence);
+            RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
         }
         return 0;
     }
@@ -4450,6 +4615,10 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
             AdvanceRollup(*fence);
             return 0;
         }
+        if (wParam == headerShadeTimer) {
+            AdvanceHeaderShade(*fence);
+            return 0;
+        }
         if (wParam == portalTimer) {
             if (selection::Active(fence->list)) return 0;
             FinishPortal(*fence);
@@ -4489,6 +4658,7 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         break;
     case WM_NCDESTROY:
         StopFade(*fence);
+        StopHeaderShade(*fence);
         CancelFadeTracking(*fence);
         fence->watcher.reset();
         fence->managedWatch.reset();

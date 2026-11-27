@@ -294,7 +294,7 @@ INT_PTR CALLBACK PickerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
         wchar_t name[81]{};
         GetDlgItemTextW(dialog,IDC_RULE_NAME,name,81);
         if (index <= 0 || static_cast<std::size_t>(index) > picker->history.size() || !RenameRule(picker->history[index-1],name)) {
-            SetDlgItemTextW(dialog,IDC_DESKTOP_STATUS,L"请选择历史规则，并填写有效的名称。");
+            SetDlgItemTextW(dialog,IDC_DESKTOP_STATUS,L"请选择历史规则，并填写不与其他规则重复的名称。");
             return TRUE;
         }
         SendDlgItemMessageW(dialog,IDC_RULE_HISTORY,CB_RESETCONTENT,0,0);
@@ -302,6 +302,28 @@ INT_PTR CALLBACK PickerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
         LoadHistory(dialog,*picker);
         SendDlgItemMessageW(dialog,IDC_RULE_HISTORY,CB_SETCURSEL,0,0);
         SetDlgItemTextW(dialog,IDC_DESKTOP_STATUS,L"规则名称已保存。");
+        return TRUE;
+    }
+    case IDC_RULE_DELETE: {
+        const auto index = SendDlgItemMessageW(dialog,IDC_RULE_HISTORY,CB_GETCURSEL,0,0);
+        if (index <= 0 || static_cast<std::size_t>(index) > picker->history.size()) {
+            SetDlgItemTextW(dialog,IDC_DESKTOP_STATUS,L"请先在历史规则中选择要删除的规则。");
+            return TRUE;
+        }
+        const auto& saved = picker->history[index - 1];
+        const auto prompt = L"删除规则“" + saved.name + L"”？规则文件会移到回收站，已使用它的整理方案需要重新选择条件。";
+        if (MessageBoxW(dialog, prompt.c_str(), L"删除规则", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES)
+            return TRUE;
+        if (!DeleteRule(saved)) {
+            SetDlgItemTextW(dialog,IDC_DESKTOP_STATUS,L"无法移入回收站，规则仍保留。");
+            return TRUE;
+        }
+        SendDlgItemMessageW(dialog,IDC_RULE_HISTORY,CB_RESETCONTENT,0,0);
+        SendDlgItemMessageW(dialog,IDC_RULE_HISTORY,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"选择历史规则…"));
+        LoadHistory(dialog,*picker);
+        SendDlgItemMessageW(dialog,IDC_RULE_HISTORY,CB_SETCURSEL,0,0);
+        SetDlgItemTextW(dialog,IDC_RULE_NAME,L"");
+        SetDlgItemTextW(dialog,IDC_DESKTOP_STATUS,L"规则已移到回收站。");
         return TRUE;
     }
     case IDC_REFERENCE_DESTINATION:
@@ -333,7 +355,7 @@ INT_PTR CALLBACK PickerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
             wchar_t name[81]{};
             GetDlgItemTextW(dialog,IDC_RULE_NAME,name,81);
             if(!RememberRule(*picker,text,name)) {
-                SetDlgItemTextW(dialog,IDC_DESKTOP_STATUS,L"无法保存规则，请检查名称和数据目录。");
+                SetDlgItemTextW(dialog,IDC_DESKTOP_STATUS,L"无法保存规则。名称不能为空，也不能与已有规则重复。");
                 return TRUE;
             }
             LoadHistory(dialog,*picker);

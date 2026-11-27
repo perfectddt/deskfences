@@ -41,6 +41,13 @@ public:
     bool SetEnabled(std::string_view id, bool enabled) const;
     std::optional<std::wstring> ReadText(std::string_view id) const;
     bool SaveText(std::string_view id, std::wstring_view text) const;
+    // Notes are stored as UTF-8 lines: one leading marker byte, then the text.
+    // ' ' is open, 'x' is done, '!' is important. Older plain text becomes one open note.
+    std::optional<std::wstring> ReadNotes(std::string_view id) const;
+    bool SaveNotes(std::string_view id, std::wstring_view notes) const;
+    std::filesystem::path ConfigDirectory() const;
+    std::filesystem::path Root() const;
+    std::filesystem::path NotesFile() const;
 
 private:
     std::filesystem::path root_;

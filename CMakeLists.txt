@@ -5,7 +5,7 @@ add_executable(DeskFences WIN32 src/main.cpp src/app_icon.rc src/appearance.cpp 
     src/color_picker.cpp src/color_picker.rc
     src/desktop_monitor.cpp src/desktop_picker.cpp src/desktop_placement.cpp src/desktop_rule.cpp src/dialog_style.cpp
     src/desktop_picker.rc src/rule_store.cpp src/fence_icons.cpp src/fence_search.cpp src/layout.cpp src/peek_shortcut.cpp src/peek_shortcut.rc
-    src/plugin_store.cpp src/plugins.cpp src/plugins.rc
+    src/plugin_store.cpp src/plugins.cpp src/plugins.rc src/org_tasks.cpp
     src/portal.cpp src/portal_drop.cpp src/fence_files.cpp src/shell_menu.cpp src/shell_menu.rc
     src/snapshots.cpp src/snapshots.rc src/wallpaper.cpp src/wallpaper.rc src/settings.cpp src/settings.rc
     src/desktop_pages.cpp src/desktop_pages.rc src/organizer.cpp src/organizer.rc
@@ -25,7 +25,7 @@ add_executable(Settings-UI-QA WIN32 build/settings-ui-qa.cpp src/appearance.cpp 
     src/color_picker.cpp src/color_picker.rc
     src/desktop_monitor.cpp src/desktop_picker.cpp src/desktop_placement.cpp src/desktop_rule.cpp src/dialog_style.cpp
     src/desktop_picker.rc src/rule_store.cpp src/fence_icons.cpp src/layout.cpp src/peek_shortcut.cpp src/peek_shortcut.rc
-    src/plugin_store.cpp src/plugins.cpp src/plugins.rc src/fence_search.cpp src/fence_files.cpp src/shell_menu.cpp src/shell_menu.rc
+    src/plugin_store.cpp src/plugins.cpp src/plugins.rc src/org_tasks.cpp src/fence_search.cpp src/fence_files.cpp src/shell_menu.cpp src/shell_menu.rc
     src/snapshots.cpp src/snapshots.rc src/wallpaper.cpp src/wallpaper.rc src/settings.cpp src/settings.rc
     src/desktop_pages.cpp src/desktop_pages.rc src/organizer.cpp src/organizer.rc
     src/appearance_templates.cpp src/appearance_templates.rc src/item_selection.cpp src/menu_style.cpp
@@ -146,4 +146,27 @@ if(BUILD_TESTING)
         target_compile_options(DeskFencesPluginStoreTest PRIVATE /utf-8)
     endif()
     add_test(NAME PluginStore COMMAND DeskFencesPluginStoreTest)
+
+    add_executable(DeskFencesRuleStoreTest tests/rule_store_test.cpp src/rule_store.cpp src/layout.cpp
+        src/desktop_rule.cpp src/desktop_placement.cpp src/ui_theme.cpp)
+    target_compile_features(DeskFencesRuleStoreTest PRIVATE cxx_std_20)
+    target_compile_definitions(DeskFencesRuleStoreTest PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
+        UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+    target_include_directories(DeskFencesRuleStoreTest PRIVATE src)
+    target_link_libraries(DeskFencesRuleStoreTest PRIVATE shell32 ole32 uuid user32)
+    if(MSVC)
+        target_compile_options(DeskFencesRuleStoreTest PRIVATE /utf-8)
+    endif()
+    add_test(NAME RuleStore COMMAND DeskFencesRuleStoreTest)
+
+    add_executable(DeskFencesOrgTasksTest tests/org_tasks_test.cpp src/org_tasks.cpp)
+    target_compile_features(DeskFencesOrgTasksTest PRIVATE cxx_std_20)
+    target_compile_definitions(DeskFencesOrgTasksTest PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
+        UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+    target_include_directories(DeskFencesOrgTasksTest PRIVATE src)
+    target_link_libraries(DeskFencesOrgTasksTest PRIVATE user32)
+    if(MSVC)
+        target_compile_options(DeskFencesOrgTasksTest PRIVATE /utf-8)
+    endif()
+    add_test(NAME OrgTasks COMMAND DeskFencesOrgTasksTest)
 endif()

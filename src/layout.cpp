@@ -30,6 +30,9 @@ constexpr std::array managedSignature{'D', 'F', 'L', 'G'};
 constexpr std::array itemStyleSignature{'D', 'F', 'L', 'H'};
 constexpr std::array signature{'D', 'F', 'L', 'I'};
 constexpr std::array sessionSignature{'D', 'F', 'L', 'J'};
+constexpr std::array headerChromeSignature{'D', 'F', 'L', 'K'};
+constexpr std::array headerShadeSignature{'D', 'F', 'L', 'L'};
+constexpr std::array rollupMotionSignature{'D', 'F', 'L', 'M'};
 constexpr std::uint32_t maxPath = 32767;
 constexpr std::uintmax_t maxFileSize = 16 * 1024 * 1024;
 constexpr std::uintmax_t placementSize = sizeof(std::uint64_t) * 2 + sizeof(RECT) + sizeof(std::uint32_t);
@@ -77,6 +80,10 @@ bool ValidAppearance(const Appearance& appearance) {
         (appearance.headerBackground == systemFenceColor || appearance.headerBackground <= 0x00FFFFFF) &&
         appearance.titleFont.size() < LF_FACESIZE && appearance.headerOpacity <= 100 && appearance.dividerWidth <= 8 &&
         (appearance.dividerColor == systemFenceColor || appearance.dividerColor <= 0x00FFFFFF) &&
+        (appearance.headerHoverBackground == systemFenceColor || appearance.headerHoverBackground <= 0x00FFFFFF) &&
+        appearance.headerHoverOpacity <= 100 && appearance.rollupDuration >= 40 && appearance.rollupDuration <= 1000 &&
+        appearance.headerHoverDuration >= 40 && appearance.headerHoverDuration <= 1000 &&
+        appearance.rollupMotion <= RollupMotion::Smooth &&
         appearance.itemView <= ItemView::Content &&
         std::none_of(appearance.titleFont.begin(), appearance.titleFont.end(), [](wchar_t ch) { return ch < 32; });
 }
@@ -109,7 +116,8 @@ void WriteText(std::ostream& output, const std::wstring& text) {
 bool ReadFence(std::istream& input, FenceState& state, bool hasFolder, bool hasRule,
                bool hasTabs, bool hasTabOrder, bool hasPage, bool hasPlacements, bool hasAppearance,
                bool hasIcons, bool hasFade, bool hasMaterial, bool hasPresentation, bool hasView, bool hasExtendedView,
-               bool hasManagedFolder, bool hasItemStyles, bool hasDesktopItems, bool hasSession) {
+               bool hasManagedFolder, bool hasItemStyles, bool hasDesktopItems, bool hasSession,
+               bool hasHeaderChrome, bool hasHeaderShade, bool hasRollupMotion) {
     std::uint32_t count{};
     if (!Read(input, state.bounds) || !ValidBounds(state.bounds) ||
         !Read(input, count) || count > maxReferences) {
@@ -242,6 +250,14 @@ bool ReadFence(std::istream& input, FenceState& state, bool hasFolder, bool hasR
         state.minimized = (window & 1) != 0;
         state.maximized = (window & 2) != 0;
     }
+    if (hasHeaderChrome) {
+        std::uint32_t place = 0;
+        if (!Read(input, state.appearance.headerHoverBackground) || !Read(input, state.appearance.headerHoverOpacity) ||
+            !Read(input, place) || place > 1 || !Read(input, state.appearance.rollupDuration)) return false;
+        state.appearance.headerAtBottom = place != 0;
+        if (hasHeaderShade && !Read(input, state.appearance.headerHoverDuration)) return false;
+        if (hasRollupMotion && !Read(input, state.appearance.rollupMotion)) return false;
+    }
     return ValidAppearance(state.appearance);
 }
 }
@@ -286,7 +302,10 @@ std::optional<State> Load(const std::filesystem::path& file, Session& session) {
         return std::nullopt;
     }
     std::uint32_t count = 1;
-    const bool hasSession = header == sessionSignature;
+    const bool hasRollupMotion = header == rollupMotionSignature;
+    const bool hasHeaderShade = hasRollupMotion || header == headerShadeSignature;
+    const bool hasHeaderChrome = hasHeaderShade || header == headerChromeSignature;
+    const bool hasSession = hasHeaderChrome || header == sessionSignature;
     const bool hasItemStyles = hasSession || header == signature || header == itemStyleSignature;
     const bool hasDesktopItems = hasSession || header == signature;
     const bool hasManagedFolder = hasItemStyles || header == managedSignature;
@@ -321,7 +340,8 @@ std::optional<State> Load(const std::filesystem::path& file, Session& session) {
         if (!ReadFence(input, fence, hasRule || header == portalSignature, hasRule,
                        hasTabs, hasOrder, hasPage, hasPlacements, hasAppearance, hasIcons,
                        hasFade, hasMaterial, hasPresentation, hasView, hasExtendedView, hasManagedFolder,
-                       hasItemStyles, hasDesktopItems, hasSession)) {
+                       hasItemStyles, hasDesktopItems, hasSession, hasHeaderChrome, hasHeaderShade,
+                       hasRollupMotion)) {
             return std::nullopt;
         }
     }
@@ -416,6 +436,7 @@ bool Save(const std::filesystem::path& file, const State& state, const Session& 
         }
         size += sizeof(std::uint32_t) * fence.desktopItems.size();
         size += sizeof(std::uint32_t) * 3 + fence.portalFolder.size() * sizeof(wchar_t);
+        size += sizeof(COLORREF) + sizeof(std::uint32_t) * 5;
         size += sizeof(fence.bounds) + sizeof(std::uint32_t) * 9 + fence.placements.size() * placementSize +
             (fence.folder.size() + fence.rule.extensions.size() + fence.rule.keyword.size()) * sizeof(wchar_t);
         size += sizeof(std::uint32_t) * 18 + sizeof(COLORREF) * 5 +
@@ -432,7 +453,7 @@ bool Save(const std::filesystem::path& file, const State& state, const Session& 
     }
 
     return storage::WriteAtomically(file, [&state, session](std::ostream& output) {
-        output.write(sessionSignature.data(), sessionSignature.size());
+        output.write(rollupMotionSignature.data(), rollupMotionSignature.size());
         Write(output, static_cast<std::uint32_t>(state.size()));
         Write(output, static_cast<std::uint32_t>((session.fencesHidden ? 1 : 0) |
             (session.desktopMode ? 2 : 0) | (session.pinned ? 4 : 0)));
@@ -513,6 +534,12 @@ bool Save(const std::filesystem::path& file, const State& state, const Session& 
             Write(output, fence.scrollRow);
             Write(output, static_cast<std::uint32_t>((fence.minimized ? 1 : 0) | (fence.maximized ? 2 : 0)));
             WriteText(output, fence.portalFolder);
+            Write(output, fence.appearance.headerHoverBackground);
+            Write(output, fence.appearance.headerHoverOpacity);
+            Write(output, static_cast<std::uint32_t>(fence.appearance.headerAtBottom));
+            Write(output, fence.appearance.rollupDuration);
+            Write(output, fence.appearance.headerHoverDuration);
+            Write(output, fence.appearance.rollupMotion);
         }
     });
 }

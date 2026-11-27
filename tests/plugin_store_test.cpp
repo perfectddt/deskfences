@@ -75,19 +75,25 @@ int main() {
         Expect(store.SetEnabled("work", true) && store.Enabled("work"), "enable plugin");
         const std::wstring text = L"换行\r\n桌面便签\U0001f4cc";
         Expect(store.ReadText("work") == L"", "initial panel is empty");
+        Expect(store.ReadNotes("work") == L"", "empty notes stay empty");
         Expect(store.SaveText("work", text) && store.ReadText("work") == text, "UTF-8 text round trip");
+        Expect(store.ReadNotes("work") == L" " + text, "plain text opens as one note");
+        Expect(!store.SaveNotes("work", L"todo"), "notes need a state marker");
+        const std::wstring notes = L" 买牛奶\r\n!交报告\r\nx已归档";
+        Expect(store.SaveNotes("work", notes) && store.ReadNotes("work") == notes, "marked notes round trip");
+        Expect(store.ReadText("work") == notes, "notes share the text file");
         Expect(store.Install(Manifest("work", 2)) == InstallResult::ConfirmationNeeded, "confirm replacement");
         Expect(store.Install(Manifest("work", 2), true) == InstallResult::Success, "update plugin");
         const auto installed = store.Installed();
         Expect(installed.size() == 1 && installed[0].version == 2, "catalog reads updated version");
-        Expect(store.Enabled("work") && store.ReadText("work") == text, "update preserves state and data");
+        Expect(store.Enabled("work") && store.ReadText("work") == notes, "update preserves state and data");
         Expect(store.Install(manifest, true) == InstallResult::Older, "reject rollback");
-        Expect(store.SetEnabled("work", false) && store.ReadText("work") == text, "disable retains text");
+        Expect(store.SetEnabled("work", false) && store.ReadText("work") == notes, "disable retains text");
         Expect(store.SetEnabled("work", true) && store.Uninstall("work"), "uninstall enabled plugin");
-        Expect(store.Installed().empty() && !store.Enabled("work") && store.ReadText("work") == text,
+        Expect(store.Installed().empty() && !store.Enabled("work") && store.ReadText("work") == notes,
                "uninstall removes registration and keeps data");
         Expect(store.Install(manifest) == InstallResult::Success && !store.Enabled("work") &&
-               store.ReadText("work") == text, "reinstall restores text, remains disabled");
+               store.ReadText("work") == notes, "reinstall restores text, remains disabled");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         cleanup();

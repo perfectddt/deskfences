@@ -42,6 +42,7 @@ constexpr std::array colorControls{
     ColorControl{IDC_FENCE_ICON_TINT, IDC_SWATCH_TINT, RGB(255, 255, 255)},
     ColorControl{IDC_TITLE_COLOR, IDC_SWATCH_TITLE, RGB(255, 255, 255)},
     ColorControl{IDC_HEADER_BACKGROUND, IDC_SWATCH_HEADER, RGB(43, 53, 71)},
+    ColorControl{IDC_HEADER_HOVER_BACKGROUND, IDC_SWATCH_HEADER_HOVER, RGB(18, 22, 31)},
     ColorControl{IDC_DIVIDER_COLOR, IDC_SWATCH_DIVIDER, RGB(104, 115, 136)}
 };
 
@@ -268,15 +269,23 @@ INT_PTR CALLBACK EditProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPara
             SendDlgItemMessageW(dialog, control, EM_SETLIMITTEXT, 2, 0);
         SendDlgItemMessageW(dialog, IDC_TITLE_COLOR, EM_SETLIMITTEXT, 7, 0);
         SendDlgItemMessageW(dialog, IDC_HEADER_BACKGROUND, EM_SETLIMITTEXT, 7, 0);
+        SendDlgItemMessageW(dialog, IDC_HEADER_HOVER_BACKGROUND, EM_SETLIMITTEXT, 7, 0);
         SendDlgItemMessageW(dialog, IDC_TITLE_FONT, EM_SETLIMITTEXT, LF_FACESIZE - 1, 0);
         SetDlgItemInt(dialog, IDC_HEADER_HEIGHT, editor->current.headerHeight, FALSE);
         SetDlgItemInt(dialog, IDC_HEADER_OPACITY, editor->current.headerOpacity, FALSE);
+        SetDlgItemInt(dialog, IDC_HEADER_HOVER_OPACITY, editor->current.headerHoverOpacity, FALSE);
+        SetDlgItemInt(dialog, IDC_ROLLUP_DURATION, editor->current.rollupDuration, FALSE);
+        SetDlgItemInt(dialog, IDC_HEADER_HOVER_DURATION, editor->current.headerHoverDuration, FALSE);
         SetDlgItemInt(dialog, IDC_DIVIDER_WIDTH, editor->current.dividerWidth, FALSE);
         SendDlgItemMessageW(dialog, IDC_HEADER_OPACITY, EM_SETLIMITTEXT, 3, 0);
+        SendDlgItemMessageW(dialog, IDC_HEADER_HOVER_OPACITY, EM_SETLIMITTEXT, 3, 0);
+        SendDlgItemMessageW(dialog, IDC_ROLLUP_DURATION, EM_SETLIMITTEXT, 4, 0);
+        SendDlgItemMessageW(dialog, IDC_HEADER_HOVER_DURATION, EM_SETLIMITTEXT, 4, 0);
         SendDlgItemMessageW(dialog, IDC_DIVIDER_WIDTH, EM_SETLIMITTEXT, 1, 0);
         SendDlgItemMessageW(dialog, IDC_DIVIDER_COLOR, EM_SETLIMITTEXT, 7, 0);
         SetDlgItemTextW(dialog, IDC_DIVIDER_COLOR, Hex(editor->current.dividerColor).c_str());
         SetDlgItemTextW(dialog, IDC_HEADER_BACKGROUND, Hex(editor->current.headerBackground).c_str());
+        SetDlgItemTextW(dialog, IDC_HEADER_HOVER_BACKGROUND, Hex(editor->current.headerHoverBackground).c_str());
         SetDlgItemTextW(dialog, IDC_TITLE_FONT, editor->current.titleFont.c_str());
         SetDlgItemInt(dialog, IDC_FENCE_ICON_SIZE, editor->current.iconSize, FALSE);
         SetDlgItemInt(dialog, IDC_FENCE_OPACITY, editor->current.opacity, FALSE);
@@ -284,6 +293,9 @@ INT_PTR CALLBACK EditProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPara
         AddChoices(dialog, IDC_TITLE_ALIGNMENT, {L"左对齐", L"居中", L"右对齐"}, static_cast<WPARAM>(editor->current.titleAlignment));
         AddChoices(dialog, IDC_TITLE_VISIBILITY, {L"决不", L"鼠标悬停", L"始终"}, static_cast<WPARAM>(editor->current.titleVisibility));
         AddChoices(dialog, IDC_FENCE_CORNERS, {L"直角", L"圆角", L"iOS 风格连续曲线"}, static_cast<WPARAM>(editor->current.corners));
+        AddChoices(dialog, IDC_HEADER_POSITION, {L"围栏上方", L"围栏下方"}, editor->current.headerAtBottom ? 1 : 0);
+        AddChoices(dialog, IDC_ROLLUP_MOTION, {L"匀速", L"先快后慢", L"先慢后快", L"两头慢"},
+                   static_cast<WPARAM>(editor->current.rollupMotion));
         SetDlgItemTextW(dialog, IDC_TITLE_COLOR, Hex(editor->current.titleColor).c_str());
         SetDlgItemInt(dialog, IDC_TITLE_SIZE, editor->current.titleSize, FALSE);
         SetDlgItemInt(dialog, IDC_FENCE_RADIUS, editor->current.radius, FALSE);
@@ -307,7 +319,8 @@ INT_PTR CALLBACK EditProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPara
     }
     if (message != WM_COMMAND || !editor) return FALSE;
     switch (LOWORD(wParam)) {
-    case IDC_SWATCH_FENCE: case IDC_SWATCH_TINT: case IDC_SWATCH_TITLE: case IDC_SWATCH_HEADER: case IDC_SWATCH_DIVIDER:
+    case IDC_SWATCH_FENCE: case IDC_SWATCH_TINT: case IDC_SWATCH_TITLE: case IDC_SWATCH_HEADER:
+    case IDC_SWATCH_HEADER_HOVER: case IDC_SWATCH_DIVIDER:
         if (HIWORD(wParam) == STN_CLICKED) {
             for (const auto& color : colorControls) if (color.preview == LOWORD(wParam)) ChooseBackground(dialog, *editor, color.field);
         }
@@ -326,6 +339,9 @@ INT_PTR CALLBACK EditProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPara
         return TRUE;
     case IDC_HEADER_CHOOSE:
         ChooseBackground(dialog, *editor, IDC_HEADER_BACKGROUND);
+        return TRUE;
+    case IDC_HEADER_HOVER_CHOOSE:
+        ChooseBackground(dialog, *editor, IDC_HEADER_HOVER_BACKGROUND);
         return TRUE;
     case IDC_DIVIDER_PICKER:
         ChooseBackground(dialog, *editor, IDC_DIVIDER_COLOR);
@@ -356,17 +372,26 @@ INT_PTR CALLBACK EditProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPara
         BOOL heightValid{};
         const auto height = GetDlgItemInt(dialog, IDC_HEADER_HEIGHT, &heightValid, FALSE);
         const auto headerBackground = ReadColor(dialog, IDC_HEADER_BACKGROUND);
+        const auto headerHover = ReadColor(dialog, IDC_HEADER_HOVER_BACKGROUND);
         const auto dividerColor = ReadColor(dialog, IDC_DIVIDER_COLOR);
-        BOOL dividerValid{}, headerOpacityValid{};
+        BOOL dividerValid{}, headerOpacityValid{}, hoverOpacityValid{}, durationValid{}, shadeValid{};
         const auto divider = GetDlgItemInt(dialog, IDC_DIVIDER_WIDTH, &dividerValid, FALSE);
         const auto headerOpacity = GetDlgItemInt(dialog, IDC_HEADER_OPACITY, &headerOpacityValid, FALSE);
+        const auto hoverOpacity = GetDlgItemInt(dialog, IDC_HEADER_HOVER_OPACITY, &hoverOpacityValid, FALSE);
+        const auto duration = GetDlgItemInt(dialog, IDC_ROLLUP_DURATION, &durationValid, FALSE);
+        const auto shadeDuration = GetDlgItemInt(dialog, IDC_HEADER_HOVER_DURATION, &shadeValid, FALSE);
+        const auto position = SendDlgItemMessageW(dialog, IDC_HEADER_POSITION, CB_GETCURSEL, 0, 0);
+        const auto motion = SendDlgItemMessageW(dialog, IDC_ROLLUP_MOTION, CB_GETCURSEL, 0, 0);
         std::array<wchar_t, LF_FACESIZE> font{};
         GetDlgItemTextW(dialog, IDC_TITLE_FONT, font.data(), LF_FACESIZE);
         const auto material = SendDlgItemMessageW(dialog, IDC_FENCE_MATERIAL, CB_GETCURSEL, 0, 0);
         BOOL valid = FALSE;
         const auto opacity = GetDlgItemInt(dialog, IDC_FENCE_OPACITY, &valid, FALSE);
-        if (!color || !tint || !titleColor || !headerBackground || !dividerColor || !heightValid ||
+        if (!color || !tint || !titleColor || !headerBackground || !headerHover || !dividerColor || !heightValid ||
             !dividerValid || divider > 8 || !headerOpacityValid || headerOpacity > 100 ||
+            !hoverOpacityValid || hoverOpacity > 100 || !durationValid || duration < 40 || duration > 1000 ||
+            !shadeValid || shadeDuration < 40 || shadeDuration > 1000 ||
+            position < 0 || position > 1 || motion < 0 || motion > static_cast<LRESULT>(layout::RollupMotion::Smooth) ||
             (height != 0 && (height < 24 || height > 84)) || !sizeValid || iconSize < 16 || iconSize > layout::maxIconSize ||
             !titleValid || titleSize < 11 || titleSize > 32 || !radiusValid || radius > 48 ||
             !valid || opacity < layout::minimumOpacity || opacity > layout::maximumOpacity || material < 0 ||
@@ -402,6 +427,12 @@ INT_PTR CALLBACK EditProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPara
         style.hideRollupHint = checked(IDC_FENCE_HINT);
         style.headerHeight = height;
         style.headerBackground = *headerBackground;
+        style.headerHoverBackground = *headerHover;
+        style.headerHoverOpacity = hoverOpacity;
+        style.headerAtBottom = position == 1;
+        style.rollupDuration = duration;
+        style.headerHoverDuration = shadeDuration;
+        style.rollupMotion = static_cast<layout::RollupMotion>(motion);
         style.dividerColor = *dividerColor;
         style.dividerWidth = divider;
         style.headerOpacity = headerOpacity;

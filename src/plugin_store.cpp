@@ -191,4 +191,43 @@ bool Store::SaveText(std::string_view id, std::wstring_view text) const {
     const auto bytes = ToUtf8(text);
     return bytes && SaveBytes(PathFor(root_, L"data", id, L".txt"), *bytes);
 }
+
+std::optional<std::wstring> Store::ReadNotes(std::string_view id) const {
+    const auto text = ReadText(id);
+    if (!text) return std::nullopt;
+    bool legacy = false;
+    for (std::size_t line = 0; line <= text->size();) {
+        const auto end = text->find(L'\n', line);
+        const auto row = text->substr(line, end == text->npos ? text->npos : end - line);
+        const auto body = !row.empty() && row.back() == L'\r' ? row.substr(0, row.size() - 1) : row;
+        if (!body.empty() && body.front() != L' ' && body.front() != L'x' && body.front() != L'!') legacy = true;
+        if (end == text->npos) break;
+        line = end + 1;
+    }
+    return legacy ? L" " + *text : *text;
+}
+
+std::filesystem::path Store::ConfigDirectory() const {
+    return root_.parent_path();
+}
+
+std::filesystem::path Store::Root() const {
+    return root_;
+}
+
+std::filesystem::path Store::NotesFile() const {
+    return root_.empty() ? std::filesystem::path{} : PathFor(root_, L"data", bundledNotesId, L".txt");
+}
+
+bool Store::SaveNotes(std::string_view id, std::wstring_view notes) const {
+    for (std::size_t line = 0; line <= notes.size();) {
+        const auto end = notes.find(L'\n', line);
+        const auto row = notes.substr(line, end == notes.npos ? notes.npos : end - line);
+        const auto body = !row.empty() && row.back() == L'\r' ? row.substr(0, row.size() - 1) : row;
+        if (!body.empty() && body.front() != L' ' && body.front() != L'x' && body.front() != L'!') return false;
+        if (end == notes.npos) break;
+        line = end + 1;
+    }
+    return SaveText(id, notes);
+}
 }

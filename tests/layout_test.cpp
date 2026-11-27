@@ -189,6 +189,10 @@ int main() {
                     (*saved)[1].appearance.headerHeight == 54 && (*saved)[1].appearance.headerBackground == RGB(22, 50, 86) &&
                     (*saved)[1].appearance.titleFont == L"Arial" &&
                     (*saved)[1].appearance.headerOpacity == 42 && (*saved)[1].appearance.dividerWidth == 3 &&
+                    (*saved)[1].appearance.headerHoverOpacity == 100 && !(*saved)[1].appearance.headerAtBottom &&
+                    (*saved)[1].appearance.rollupDuration == 180 &&
+                    (*saved)[1].appearance.headerHoverDuration == 160 &&
+                    (*saved)[1].appearance.rollupMotion == layout::RollupMotion::Smooth &&
                     (*saved)[1].appearance.dividerColor == RGB(50, 140, 200) && (*saved)[1].appearance.detailsPane &&
                     (*saved)[1].appearance.previewPane && (*saved)[1].appearance.hideExtensions &&
                     (*saved)[1].appearance.compactItems && (*saved)[1].appearance.itemView == layout::ItemView::Details &&
@@ -244,9 +248,9 @@ int main() {
     std::ifstream input(file, std::ios::binary);
     std::string bytes{std::istreambuf_iterator<char>(input), {}};
     input.close();
-    // Drop the session flags and each fence's session tail to recover the previous format.
+    // Drop the session flags and each fence's session, header, shade, and motion tail.
     if (bytes.size() > 12) bytes.erase(bytes.begin() + 8, bytes.begin() + 12);
-    bytes.resize(bytes.size() - 4 * sizeof(std::uint32_t));
+    bytes.resize(bytes.size() - 10 * sizeof(std::uint32_t));
     const std::string itemStyle = std::string("DFLI") + bytes.substr(4);
     {
         std::ofstream legacy(file, std::ios::binary | std::ios::trunc);

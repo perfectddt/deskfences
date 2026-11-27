@@ -26,6 +26,7 @@ enum class TitleVisibility : std::uint32_t { Never, Hover, Always };
 enum class Corners : std::uint32_t { Square, Rounded, Continuous };
 enum class SortBy : std::uint32_t { None, Name, Size, Type, Created, Modified, Added, Opened };
 enum class ItemView : std::uint32_t { List, Details, Tiles, Content };
+enum class RollupMotion : std::uint32_t { Linear, EaseOut, EaseIn, Smooth };
 
 struct ItemStyle {
     COLORREF color = systemFenceColor;
@@ -75,6 +76,12 @@ struct Appearance {
     ItemStyle desktopStyle;
     bool locked = false;
     files::DropMode ruleMode = files::DropMode::Reference;
+    COLORREF headerHoverBackground = systemFenceColor;
+    std::uint32_t headerHoverOpacity = 100;
+    bool headerAtBottom = false;
+    std::uint32_t rollupDuration = 180;
+    std::uint32_t headerHoverDuration = 160;
+    RollupMotion rollupMotion = RollupMotion::Smooth;
 };
 
 struct DisplayPlacement {
