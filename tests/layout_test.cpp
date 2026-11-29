@@ -17,14 +17,14 @@ int main() {
     const layout::FenceState first{{-1000, 50, -500, 350}, {L"D:\\资料\\项目.pdf", L"C:\\notes.txt"},
                                    {}, {}, 7, false, 1, 1, {}};
     const layout::FenceState second{{40, 60, 400, 400}, {L"C:\\other.txt"}, {}, {L"PDF", L"方案"},
-                                    7, true, 0, 2, {{12345, 55, {40, 60, 400, 400}, 2}},
+                                    7, true, 0, 2, {}, {{12345, 55, {40, 60, 400, 400}, 2}},
                                     {L"工作资料", RGB(48, 64, 96), 85, 32, RGB(215, 120, 42), true,
                                      layout::Material::Mica, layout::TitleAlignment::Right,
                                      layout::TitleVisibility::Hover, layout::Corners::Continuous, 22,
                                      RGB(255, 212, 102), 21, false, true, true, false, true,
                                      layout::SortBy::Modified, true, true, true, 54, RGB(22, 50, 86), L"Arial",
                                      42, 3, RGB(50, 140, 200), layout::ItemView::Details, true, true, true, true}};
-    const layout::FenceState portal{{120, 130, 500, 450}, {}, L"D:\\资料", {}, 0, false, 0, 0, {},
+    const layout::FenceState portal{{120, 130, 500, 450}, {}, L"D:\\资料", {}, 0, false, 0, 0, {}, {},
                                     {}, {}, {}, false, 6, L"D:\\资料\\子目录", true, false};
     const layout::State original{first, second, portal};
     const auto check = [](bool result, const char* message) {
@@ -193,6 +193,7 @@ int main() {
                     (*saved)[1].appearance.rollupDuration == 180 &&
                     (*saved)[1].appearance.headerHoverDuration == 160 &&
                     (*saved)[1].appearance.rollupMotion == layout::RollupMotion::Smooth &&
+                    (*saved)[0].mirroredPages.empty() && (*saved)[1].mirroredPages.empty() &&
                     (*saved)[1].appearance.dividerColor == RGB(50, 140, 200) && (*saved)[1].appearance.detailsPane &&
                     (*saved)[1].appearance.previewPane && (*saved)[1].appearance.hideExtensions &&
                     (*saved)[1].appearance.compactItems && (*saved)[1].appearance.itemView == layout::ItemView::Details &&
@@ -205,10 +206,12 @@ int main() {
     changed.front().managedFolder = L"C:\\DeskFences\\data\\layout-files\\fence-1";
     changed.front().tabGroup = 0;
     changed.front().desktopPage = 12;
+    changed.front().mirroredPages = {1, 4};
     passed &= check(layout::Save(file,changed),"Managed storage layout save failed.");
     const auto managed = layout::Load(file);
     passed &= check(managed && managed->front().managedFolder == changed.front().managedFolder &&
-        managed->front().desktopPage == 12,"Managed folders and additional desktop pages must round-trip.");
+        managed->front().desktopPage == 12 && managed->front().mirroredPages == changed.front().mirroredPages,
+        "Managed folders, desktop pages, and mirrored pages must round-trip.");
     changed.front().appearance.referenceStyle = {RGB(130,140,150),RGB(80,90,100),22,true,true,L"Arial"};
     changed.front().appearance.managedStyle = {RGB(230,240,250),RGB(50,60,70),18,false,true,L"Segoe UI"};
     changed.front().appearance.desktopStyle = {RGB(123,45,67),RGB(12,34,56),17,true,false,L"Consolas"};
@@ -248,9 +251,9 @@ int main() {
     std::ifstream input(file, std::ios::binary);
     std::string bytes{std::istreambuf_iterator<char>(input), {}};
     input.close();
-    // Drop the session flags and each fence's session, header, shade, and motion tail.
+    // Drop the session flags and each fence's session, header, shade, motion, mirror, and type tail.
     if (bytes.size() > 12) bytes.erase(bytes.begin() + 8, bytes.begin() + 12);
-    bytes.resize(bytes.size() - 10 * sizeof(std::uint32_t));
+    bytes.resize(bytes.size() - 12 * sizeof(std::uint32_t));
     const std::string itemStyle = std::string("DFLI") + bytes.substr(4);
     {
         std::ofstream legacy(file, std::ios::binary | std::ios::trunc);

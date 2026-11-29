@@ -33,6 +33,8 @@ constexpr std::array sessionSignature{'D', 'F', 'L', 'J'};
 constexpr std::array headerChromeSignature{'D', 'F', 'L', 'K'};
 constexpr std::array headerShadeSignature{'D', 'F', 'L', 'L'};
 constexpr std::array rollupMotionSignature{'D', 'F', 'L', 'M'};
+constexpr std::array mirroredPagesSignature{'D', 'F', 'L', 'N'};
+constexpr std::array fenceTypeSignature{'D', 'F', 'L', 'O'};
 constexpr std::uint32_t maxPath = 32767;
 constexpr std::uintmax_t maxFileSize = 16 * 1024 * 1024;
 constexpr std::uintmax_t placementSize = sizeof(std::uint64_t) * 2 + sizeof(RECT) + sizeof(std::uint32_t);
@@ -117,7 +119,8 @@ bool ReadFence(std::istream& input, FenceState& state, bool hasFolder, bool hasR
                bool hasTabs, bool hasTabOrder, bool hasPage, bool hasPlacements, bool hasAppearance,
                bool hasIcons, bool hasFade, bool hasMaterial, bool hasPresentation, bool hasView, bool hasExtendedView,
                bool hasManagedFolder, bool hasItemStyles, bool hasDesktopItems, bool hasSession,
-               bool hasHeaderChrome, bool hasHeaderShade, bool hasRollupMotion) {
+               bool hasHeaderChrome, bool hasHeaderShade, bool hasRollupMotion, bool hasMirroredPages,
+               bool hasFenceType) {
     std::uint32_t count{};
     if (!Read(input, state.bounds) || !ValidBounds(state.bounds) ||
         !Read(input, count) || count > maxReferences) {
@@ -258,6 +261,20 @@ bool ReadFence(std::istream& input, FenceState& state, bool hasFolder, bool hasR
         if (hasHeaderShade && !Read(input, state.appearance.headerHoverDuration)) return false;
         if (hasRollupMotion && !Read(input, state.appearance.rollupMotion)) return false;
     }
+    if (hasMirroredPages) {
+        std::uint32_t mirrors = 0;
+        if (!Read(input, mirrors) || mirrors >= pageCount) return false;
+        state.mirroredPages.reserve(mirrors);
+        for (std::uint32_t index = 0; index < mirrors; ++index) {
+            std::uint32_t page = 0;
+            if (!Read(input, page) || page >= pageCount || page == state.desktopPage ||
+                (!state.mirroredPages.empty() && page <= state.mirroredPages.back())) return false;
+            state.mirroredPages.push_back(page);
+        }
+    }
+    if (hasFenceType) {
+        if (!Read(input, state.type) || state.type > FenceType::Todo) return false;
+    }
     return ValidAppearance(state.appearance);
 }
 }
@@ -302,7 +319,9 @@ std::optional<State> Load(const std::filesystem::path& file, Session& session) {
         return std::nullopt;
     }
     std::uint32_t count = 1;
-    const bool hasRollupMotion = header == rollupMotionSignature;
+    const bool hasFenceType = header == fenceTypeSignature;
+    const bool hasMirroredPages = hasFenceType || header == mirroredPagesSignature;
+    const bool hasRollupMotion = hasMirroredPages || header == rollupMotionSignature;
     const bool hasHeaderShade = hasRollupMotion || header == headerShadeSignature;
     const bool hasHeaderChrome = hasHeaderShade || header == headerChromeSignature;
     const bool hasSession = hasHeaderChrome || header == sessionSignature;
@@ -341,7 +360,7 @@ std::optional<State> Load(const std::filesystem::path& file, Session& session) {
                        hasTabs, hasOrder, hasPage, hasPlacements, hasAppearance, hasIcons,
                        hasFade, hasMaterial, hasPresentation, hasView, hasExtendedView, hasManagedFolder,
                        hasItemStyles, hasDesktopItems, hasSession, hasHeaderChrome, hasHeaderShade,
-                       hasRollupMotion)) {
+                       hasRollupMotion, hasMirroredPages, hasFenceType)) {
             return std::nullopt;
         }
     }
@@ -382,6 +401,7 @@ void NormalizeTabs(State& state) {
         const auto* active = selected == members.end() ? members.front() : *selected;
         const RECT bounds = active->bounds;
         const auto page = active->desktopPage;
+        const auto mirrors = active->mirroredPages;
         const bool maximized = active->maximized;
         const bool minimized = active->minimized;
         for (std::size_t index = 0; index < members.size(); ++index) {
@@ -389,6 +409,7 @@ void NormalizeTabs(State& state) {
             members[index]->activeTab = members[index] == active;
             members[index]->bounds = bounds;
             members[index]->desktopPage = page;
+            members[index]->mirroredPages = mirrors;
             members[index]->maximized = maximized;
             members[index]->minimized = minimized;
             if (members[index] != active) members[index]->placements = active->placements;
@@ -408,6 +429,13 @@ bool Save(const std::filesystem::path& file, const State& state, const Session& 
     for (const auto& fence : state) {
         if (!ValidBounds(fence.bounds) || fence.paths.size() > maxReferences || fence.tabGroup > maxFences ||
             fence.tabOrder >= maxFences || fence.desktopPage >= pageCount ||
+            fence.mirroredPages.size() >= pageCount ||
+            std::adjacent_find(fence.mirroredPages.begin(), fence.mirroredPages.end(),
+                [&fence](std::uint32_t left, std::uint32_t right) {
+                    return left >= right || left == fence.desktopPage || left >= pageCount;
+                }) != fence.mirroredPages.end() ||
+            (!fence.mirroredPages.empty() && (fence.mirroredPages.back() == fence.desktopPage ||
+                                              fence.mirroredPages.back() >= pageCount)) ||
             !ValidAppearance(fence.appearance) ||
             !ValidManagedFolder(fence.managedFolder) ||
             fence.placements.size() > maxDisplayProfiles ||
@@ -437,6 +465,8 @@ bool Save(const std::filesystem::path& file, const State& state, const Session& 
         size += sizeof(std::uint32_t) * fence.desktopItems.size();
         size += sizeof(std::uint32_t) * 3 + fence.portalFolder.size() * sizeof(wchar_t);
         size += sizeof(COLORREF) + sizeof(std::uint32_t) * 5;
+        size += sizeof(std::uint32_t) * 1 + fence.mirroredPages.size() * sizeof(std::uint32_t);
+        size += sizeof(std::uint32_t);
         size += sizeof(fence.bounds) + sizeof(std::uint32_t) * 9 + fence.placements.size() * placementSize +
             (fence.folder.size() + fence.rule.extensions.size() + fence.rule.keyword.size()) * sizeof(wchar_t);
         size += sizeof(std::uint32_t) * 18 + sizeof(COLORREF) * 5 +
@@ -453,7 +483,7 @@ bool Save(const std::filesystem::path& file, const State& state, const Session& 
     }
 
     return storage::WriteAtomically(file, [&state, session](std::ostream& output) {
-        output.write(rollupMotionSignature.data(), rollupMotionSignature.size());
+        output.write(fenceTypeSignature.data(), fenceTypeSignature.size());
         Write(output, static_cast<std::uint32_t>(state.size()));
         Write(output, static_cast<std::uint32_t>((session.fencesHidden ? 1 : 0) |
             (session.desktopMode ? 2 : 0) | (session.pinned ? 4 : 0)));
@@ -540,6 +570,9 @@ bool Save(const std::filesystem::path& file, const State& state, const Session& 
             Write(output, fence.appearance.rollupDuration);
             Write(output, fence.appearance.headerHoverDuration);
             Write(output, fence.appearance.rollupMotion);
+            Write(output, static_cast<std::uint32_t>(fence.mirroredPages.size()));
+            for (const auto page : fence.mirroredPages) Write(output, page);
+            Write(output, fence.type);
         }
     });
 }

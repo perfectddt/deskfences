@@ -152,7 +152,22 @@ void CALLBACK Cache::Run(PTP_CALLBACK_INSTANCE, void* context) {
     if (SUCCEEDED(apartment)) CoUninitialize();
     --running;
     job.ready.store(true, std::memory_order_release);
-    PostMessageW(job.notify, job.message, 0, 0);
+    if (job.readyEvent) SetEvent(job.readyEvent);
+    if (job.notify) PostMessageW(job.notify, job.message, 0, 0);
+}
+
+bool Cache::Start(const std::shared_ptr<Job>& job) {
+    if (job->started.exchange(true)) return true;
+    auto owner = std::make_unique<std::shared_ptr<Job>>(job);
+    auto* context = owner.release();
+    ++running;
+    if (!TrySubmitThreadpoolCallback(Run, context, nullptr)) {
+        --running;
+        job->started.store(false);
+        delete context;
+        return false;
+    }
+    return true;
 }
 
 HICON Cache::Get(Request request, HWND notify, UINT message) {
@@ -160,10 +175,10 @@ HICON Cache::Get(Request request, HWND notify, UINT message) {
     for (auto& entry : entries_) {
         if (entry.job->request == request) {
             entry.lastUse = now;
+            if (!entry.job->started.load()) Start(entry.job);
             return entry.job->ready.load(std::memory_order_acquire) ? entry.job->icon.get() : nullptr;
         }
     }
-    if (running.load() >= maxWorkers) return nullptr;
     if (entries_.size() == maxCache) {
         const auto oldest = std::min_element(entries_.begin(), entries_.end(), [](const auto& a, const auto& b) {
             return a.lastUse < b.lastUse;
@@ -178,16 +193,56 @@ HICON Cache::Get(Request request, HWND notify, UINT message) {
     job->request = std::move(request);
     job->notify = notify;
     job->message = message;
-    auto owner = std::make_unique<std::shared_ptr<Job>>(job);
     entries_.push_back({job, now});
-    auto* context = owner.release();
-    ++running;
-    if (!TrySubmitThreadpoolCallback(Run, context, nullptr)) {
-        --running;
-        delete context;
-        entries_.pop_back();
-    }
+    if (running.load() < maxWorkers) Start(job);
     return nullptr;
+}
+
+HICON Cache::GetBlocking(Request request) {
+    const auto now = GetTickCount64();
+    std::shared_ptr<Job> job;
+    for (auto& entry : entries_) {
+        if (entry.job->request == request) {
+            entry.lastUse = now;
+            job = entry.job;
+            break;
+        }
+    }
+    if (!job) {
+        if (entries_.size() == maxCache) {
+            const auto oldest = std::min_element(entries_.begin(), entries_.end(), [](const auto& a, const auto& b) {
+                return a.lastUse < b.lastUse;
+            });
+            if (!oldest->job->ready.load(std::memory_order_acquire)) {
+                if (!Start(oldest->job)) {
+                    try { oldest->job->icon = Load(oldest->job->request); } catch (...) {}
+                    oldest->job->ready.store(true, std::memory_order_release);
+                    if (oldest->job->readyEvent) SetEvent(oldest->job->readyEvent);
+                }
+                if (oldest->job->readyEvent) WaitForSingleObject(oldest->job->readyEvent, INFINITE);
+            }
+            entries_.erase(oldest);
+        }
+        job = std::make_shared<Job>();
+        job->request = std::move(request);
+        entries_.push_back({job, now});
+    }
+    if (!job->ready.load(std::memory_order_acquire)) {
+        if (!job->started.load() && !Start(job)) {
+            try { job->icon = Load(job->request); } catch (...) {}
+            job->ready.store(true, std::memory_order_release);
+            if (job->readyEvent) SetEvent(job->readyEvent);
+        }
+        if (job->readyEvent) WaitForSingleObject(job->readyEvent, INFINITE);
+    }
+    return job->icon.get();
+}
+
+void Cache::Pump() {
+    for (auto& entry : entries_) {
+        if (running.load() >= maxWorkers) return;
+        if (!entry.job->started.load()) Start(entry.job);
+    }
 }
 
 void Cache::Clear() {

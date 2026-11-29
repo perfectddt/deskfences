@@ -874,6 +874,8 @@ void CloseDialogsForExit() {
 
 INT_PTR ShowDialog(HINSTANCE instance, LPCWSTR resource, HWND owner, DLGPROC procedure, LPARAM data) {
     if (closingDialogs) return IDCANCEL;
+    if (!pageHost && owner && (GetWindowLongPtrW(owner, GWL_STYLE) & WS_CHILD))
+        owner = GetAncestor(owner, GA_ROOT);
     DialogEntry entry{procedure, data};
     if (IS_INTRESOURCE(resource)) entry.resource = static_cast<UINT>(reinterpret_cast<UINT_PTR>(resource));
     if (pageHost) {

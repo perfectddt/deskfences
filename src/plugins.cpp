@@ -5,6 +5,7 @@
 #include "plugin_store.h"
 #include "plugins_ids.h"
 #include "text_match.h"
+#include "todo_tasks.h"
 #include "ui_theme.h"
 
 #include <shlobj.h>
@@ -23,6 +24,7 @@ namespace {
 struct Manager {
     HINSTANCE instance;
     Store store;
+    std::filesystem::path layoutFile;
     std::vector<Package> packages;
     SearchSource searchSource;
 };
@@ -38,15 +40,8 @@ struct SearchPanel {
     SearchResults results;
 };
 
-struct Note {
-    wchar_t mark = L' ';
-    bool today = false;
-    std::wstring text;
-    std::wstring file;
-    std::filesystem::path path;
-};
-
-enum class NoteView { All, Today, Important, Done };
+using Note = todo::Item;
+using NoteView = todo::View;
 
 struct NotesPanel {
     const Store& store;
@@ -158,51 +153,19 @@ void OpenLocation(HWND dialog, const std::filesystem::path& path, bool selectFil
 }
 
 std::wstring NotesText(const std::vector<Note>& notes) {
-    std::wstring text;
-    for (const auto& note : notes) {
-        if (!text.empty()) text += L"\r\n";
-        text += note.mark;
-        if (note.today) text += L'@';
-        text += note.text;
-    }
-    return text;
+    return todo::SerializeLocal(notes);
 }
 
 std::vector<Note> ParseNotes(std::wstring_view stored) {
-    std::vector<Note> notes;
-    for (std::size_t line = 0; line <= stored.size();) {
-        const auto end = stored.find(L'\n', line);
-        auto row = stored.substr(line, end == stored.npos ? stored.npos : end - line);
-        if (!row.empty() && row.back() == L'\r') row.remove_suffix(1);
-        if (!row.empty()) {
-            Note note;
-            note.mark = row.front() == L'x' || row.front() == L'!' ? row.front() : L' ';
-            row.remove_prefix(1);
-            note.today = !row.empty() && row.front() == L'@';
-            if (note.today) row.remove_prefix(1);
-            note.text = std::wstring(row);
-            if (!note.text.empty()) notes.push_back(std::move(note));
-        }
-        if (end == stored.npos) break;
-        line = end + 1;
-    }
-    return notes;
+    return todo::ParseLocal(stored);
 }
 
 bool NoteVisible(const Note& note, NoteView view) {
-    switch (view) {
-    case NoteView::Today: return note.today && note.mark != L'x';
-    case NoteView::Important: return note.mark == L'!';
-    case NoteView::Done: return note.mark == L'x';
-    case NoteView::All: return note.mark != L'x';
-    }
-    return false;
+    return todo::Visible(note, view);
 }
 
 int NoteCount(const std::vector<Note>& notes, NoteView view) {
-    int count = 0;
-    for (const auto& note : notes) if (NoteVisible(note, view)) ++count;
-    return count;
+    return todo::Count(notes, view);
 }
 
 bool SaveNotes(HWND dialog, NotesPanel& panel) {
@@ -226,12 +189,14 @@ void RefreshNotes(HWND dialog, NotesPanel& panel) {
     }
     panel.visible.clear();
     const HWND list = GetDlgItem(dialog, IDC_NOTES_LIST);
+    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
     for (std::size_t index = 0; index < panel.notes.size(); ++index) {
         if (!NoteVisible(panel.notes[index], panel.view)) continue;
         panel.visible.push_back(index);
         SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(panel.notes[index].text.c_str()));
     }
+    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
     const bool empty = panel.visible.empty();
     ShowWindow(list, empty ? SW_HIDE : SW_SHOW);
     const auto* message = panel.view == NoteView::Done ? L"没有已完成的待办。" :
@@ -243,7 +208,10 @@ void RefreshNotes(HWND dialog, NotesPanel& panel) {
                                   [](const auto& note) { return note.mark == L'x'; });
     EnableWindow(GetDlgItem(dialog, IDC_NOTES_CLEAR), done);
     EnableWindow(GetDlgItem(dialog, IDC_NOTES_DRAFT), !panel.org);
-    SetDlgItemTextW(dialog, IDC_NOTES_DRAFT, panel.org ? L"Org 待办为只读" : L"+  添加待办");
+    // A cue banner does not change the edit text, so refreshing the list cannot
+    // post another change notification and refresh again.
+    SendDlgItemMessageW(dialog, IDC_NOTES_DRAFT, EM_SETCUEBANNER, TRUE,
+                        reinterpret_cast<LPARAM>(panel.org ? L"Org 待办为只读" : L"+  添加待办"));
 }
 
 void AddNote(HWND dialog, NotesPanel& panel) {
@@ -316,16 +284,7 @@ void LoadOrg(HWND dialog, NotesPanel& panel) {
         return;
     }
     panel.org = true;
-    panel.notes.clear();
-    for (const auto& item : result.items) {
-        Note note;
-        note.mark = item.done ? L'x' : item.priority == L'A' || item.priority == L'a' ? L'!' : L' ';
-        note.today = item.today;
-        note.text = item.title;
-        note.file = item.file;
-        note.path = item.path;
-        panel.notes.push_back(std::move(note));
-    }
+    panel.notes = todo::FromOrg(result);
     panel.dirty = false;
     RefreshNotes(dialog, panel);
     auto status = L"读取到 " + std::to_wstring(panel.notes.size()) + L" 条 Org 待办，只读。";
@@ -349,7 +308,56 @@ std::optional<std::filesystem::path> BrowseOrg(HWND dialog) {
     return std::filesystem::path(path.data());
 }
 
-INT_PTR CALLBACK NotesProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+struct TodoSettingsPanel {
+    std::filesystem::path layoutFile;
+    todo::Settings settings;
+};
+
+INT_PTR CALLBACK TodoSettingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        auto* panel = reinterpret_cast<TodoSettingsPanel*>(lParam);
+        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(panel));
+        CheckDlgButton(dialog, IDC_TODO_ENABLE, panel->settings.enabled ? BST_CHECKED : BST_UNCHECKED);
+        SetDlgItemTextW(dialog, IDC_TODO_ORG, panel->settings.orgFolder.c_str());
+        SetDlgItemTextW(dialog, IDC_TODO_FILTER, panel->settings.filter.c_str());
+        SendDlgItemMessageW(dialog, IDC_TODO_ORG, EM_SETLIMITTEXT, MAX_PATH - 1, 0);
+        SendDlgItemMessageW(dialog, IDC_TODO_FILTER, EM_SETLIMITTEXT, 240, 0);
+        SetDlgItemTextW(dialog, IDC_TODO_STATUS, panel->settings.orgFolder.empty()
+            ? L"本机待办保存于插件数据目录。" : L"Org 待办由所选文件夹读取。\r\n完成状态由 Org 文件管理。");
+        return TRUE;
+    }
+    auto* panel = reinterpret_cast<TodoSettingsPanel*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (!panel) return FALSE;
+    if (message == WM_COMMAND && LOWORD(wParam) == IDC_TODO_BROWSE) {
+        if (const auto folder = BrowseOrg(dialog)) SetDlgItemTextW(dialog, IDC_TODO_ORG, folder->c_str());
+        return TRUE;
+    }
+    if (message == WM_COMMAND && LOWORD(wParam) == IDOK) {
+        std::array<wchar_t, MAX_PATH> folder{};
+        std::array<wchar_t, 241> filter{};
+        GetDlgItemTextW(dialog, IDC_TODO_ORG, folder.data(), static_cast<int>(folder.size()));
+        GetDlgItemTextW(dialog, IDC_TODO_FILTER, filter.data(), static_cast<int>(filter.size()));
+        auto settings = panel->settings;
+        settings.enabled = IsDlgButtonChecked(dialog, IDC_TODO_ENABLE) == BST_CHECKED;
+        settings.orgFolder = text::Trim(std::wstring_view(folder.data()));
+        settings.filter = std::wstring(text::Trim(std::wstring_view(filter.data())));
+        if (settings.filter.empty()) settings.filter = L"status:TODO deadline:today";
+        if (!SaveTodoSettings(panel->layoutFile, settings)) {
+            SetDlgItemTextW(dialog, IDC_TODO_STATUS, L"保存失败，请检查插件数据目录。\r\n设置仍保留在当前窗口。");
+            return TRUE;
+        }
+        panel->settings = std::move(settings);
+        EndDialog(dialog, IDOK);
+        return TRUE;
+    }
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wParam) == IDCANCEL)) {
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+[[maybe_unused]] INT_PTR CALLBACK NotesProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_INITDIALOG) {
         auto* panel = reinterpret_cast<NotesPanel*>(lParam);
         SetWindowLongPtrW(dialog, DWLP_USER, lParam);
@@ -357,7 +365,6 @@ INT_PTR CALLBACK NotesProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPar
         SendDlgItemMessageW(dialog, IDC_NOTES_DRAFT, EM_SETLIMITTEXT, 240, 0);
         SendDlgItemMessageW(dialog, IDC_NOTES_ORG, EM_SETLIMITTEXT, MAX_PATH - 1, 0);
         SendDlgItemMessageW(dialog, IDC_NOTES_FILTER, EM_SETLIMITTEXT, 240, 0);
-        SetDlgItemTextW(dialog, IDC_NOTES_DRAFT, L"+  添加待办");
         SetDlgItemTextW(dialog, IDC_NOTES_FILTER, L"status:TODO deadline:today");
         const auto dpi = GetDpiForWindow(dialog);
         SendDlgItemMessageW(dialog, IDC_NOTES_LIST, LB_SETITEMHEIGHT, 0, MulDiv(28, dpi, 96));
@@ -394,10 +401,7 @@ INT_PTR CALLBACK NotesProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPar
         }
         return FALSE;
     }
-    if (message == WM_COMMAND && LOWORD(wParam) == IDC_NOTES_DRAFT && HIWORD(wParam) == EN_SETFOCUS) {
-        std::array<wchar_t, 16> current{};
-        GetDlgItemTextW(dialog, IDC_NOTES_DRAFT, current.data(), static_cast<int>(current.size()));
-        if (current[0] == L'+') SetDlgItemTextW(dialog, IDC_NOTES_DRAFT, L"");
+    if (message == WM_COMMAND && LOWORD(wParam) == IDC_NOTES_DRAFT && HIWORD(wParam) == EN_CHANGE) {
         return TRUE;
     }
     if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wParam) == IDCANCEL)) {
@@ -410,13 +414,13 @@ INT_PTR CALLBACK NotesProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPar
     }
     if (message != WM_COMMAND) return FALSE;
     const auto command = LOWORD(wParam);
+    if (command == IDOK || (command == IDC_NOTES_DRAFT && HIWORD(wParam) == EN_CHANGE)) {
+        if (command == IDOK) AddNote(dialog, *panel);
+        return TRUE;
+    }
     if (command >= IDC_NOTES_ALL && command <= IDC_NOTES_DONE) {
         panel->view = static_cast<NoteView>(command - IDC_NOTES_ALL);
         RefreshNotes(dialog, *panel);
-        return TRUE;
-    }
-    if (command == IDC_NOTES_DRAFT) {
-        AddNote(dialog, *panel);
         return TRUE;
     }
     if (command == IDC_NOTES_LIST && HIWORD(wParam) == LBN_DBLCLK) {
@@ -596,6 +600,11 @@ INT_PTR CALLBACK ManagerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lP
             const auto id = plugin->id;
             const bool enable = !manager->store.Enabled(id);
             if (manager->store.SetEnabled(id, enable)) {
+                if (id == bundledNotesId) {
+                    auto settings = ReadTodoSettings(manager->layoutFile);
+                    settings.enabled = enable;
+                    SaveTodoSettings(manager->layoutFile, settings);
+                }
                 SetDlgItemTextW(dialog, IDC_PLUGIN_STATUS, enable ? L"已启用插件。" : L"已停用插件。");
                 Reload(dialog, *manager, id);
             } else {
@@ -612,14 +621,7 @@ INT_PTR CALLBACK ManagerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lP
                 return TRUE;
             }
             if (plugin->id == bundledNotesId) {
-                const auto stored = manager->store.ReadNotes(plugin->id);
-                if (!stored) {
-                    SetDlgItemTextW(dialog, IDC_PLUGIN_STATUS, L"无法读取待办，原数据已保留。");
-                    return TRUE;
-                }
-                NotesPanel panel{manager->store, *plugin, ParseNotes(*stored), {}, NoteView::All, false, false, {}, {}};
-                ui::ShowDialog(manager->instance, MAKEINTRESOURCEW(IDD_NOTES), dialog, NotesProc,
-                                reinterpret_cast<LPARAM>(&panel));
+                OpenTodoSettings(manager->instance, dialog, manager->layoutFile);
                 return TRUE;
             }
             const auto text = manager->store.ReadText(plugin->id);
@@ -656,8 +658,48 @@ INT_PTR CALLBACK ManagerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lP
 }
 }
 
+todo::Settings ReadTodoSettings(const std::filesystem::path& layoutFile) {
+    Store store(layoutFile);
+    todo::Settings settings;
+    if (const auto stored = store.ReadText("notes-config")) {
+        if (const auto parsed = todo::ParseSettings(*stored)) settings = *parsed;
+    } else {
+        settings.enabled = store.Enabled(bundledNotesId);
+    }
+    return settings;
+}
+
+bool SaveTodoSettings(const std::filesystem::path& layoutFile, const todo::Settings& settings) {
+    Store store(layoutFile);
+    return store.SaveText("notes-config", todo::SerializeSettings(settings)) &&
+        store.SetEnabled(bundledNotesId, settings.enabled);
+}
+
+TodoData ReadTodoData(const std::filesystem::path& layoutFile) {
+    TodoData data;
+    data.settings = ReadTodoSettings(layoutFile);
+    Store store(layoutFile);
+    if (data.settings.orgFolder.empty()) {
+        const auto stored = store.ReadNotes(bundledNotesId);
+        data.items = stored ? todo::ParseLocal(*stored) : std::vector<todo::Item>{};
+        return data;
+    }
+    const auto result = orgtasks::ReadFolder(data.settings.orgFolder, data.settings.filter);
+    data.missing = result.missing;
+    data.limited = result.limited;
+    data.org = !result.missing;
+    if (!result.missing) data.items = todo::FromOrg(result);
+    return data;
+}
+
+void OpenTodoSettings(HINSTANCE instance, HWND owner, const std::filesystem::path& layoutFile) {
+    TodoSettingsPanel panel{layoutFile, ReadTodoSettings(layoutFile)};
+    ui::ShowDialog(instance, MAKEINTRESOURCEW(IDD_TODO_SETTINGS), owner, TodoSettingsProc,
+                   reinterpret_cast<LPARAM>(&panel));
+}
+
 void OpenManager(HINSTANCE instance, HWND owner, const std::filesystem::path& layoutFile, SearchSource source) {
-    Manager manager{instance, Store(layoutFile), {}, std::move(source)};
+    Manager manager{instance, Store(layoutFile), layoutFile, {}, std::move(source)};
     ui::ShowDialog(instance, MAKEINTRESOURCEW(IDD_PLUGIN_MANAGER), owner, ManagerProc,
                     reinterpret_cast<LPARAM>(&manager));
 }

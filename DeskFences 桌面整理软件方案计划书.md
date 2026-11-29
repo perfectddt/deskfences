@@ -205,9 +205,11 @@ ctest --test-dir build --output-on-failure
 
 ### x64 预览安装包
 
-`DeskFences-0.10.29-x64.msi` 为当前用户安装应用，首次安装可选择可写目录，默认是 `%LOCALAPPDATA%\Programs\DeskFences`，升级沿用已有位置。Windows 开始菜单会添加入口。MSI 内含完整程序，安装时可以离线。升级或卸载前请通过托盘退出 DeskFences。卸载入口在「设置 → 应用 → 已安装的应用」，布局、快照、Peek 快捷键和插件数据保留在 `%LOCALAPPDATA%\DeskFences`。预览包当前尚未签名。
+`DeskFences-0.10.46-x64.msi` 为当前用户安装应用，安装时可选择可写目录，默认是 `%LOCALAPPDATA%\Programs\DeskFences`；已有安装默认沿用旧目录。Windows 开始菜单会添加入口。MSI 内含完整程序，安装时可以离线。升级或卸载前请通过托盘退出 DeskFences。卸载入口在「设置 → 应用 → 已安装的应用」，布局、快照、Peek 快捷键和插件数据保留在 `%LOCALAPPDATA%\DeskFences`。预览包当前尚未签名。
 
-更高版本覆盖安装，重复安装同一版本也会替换上一个包。低版本安装会被拦截。打包采用三段版本号。旧版本在新文件写入后移除。 [WiX 覆盖升级行为](https://docs.firegiant.com/wix/schema/wxs/majorupgrade/)
+若程序位于非系统盘，本机 Windows Installer 替换文件时可能在 `Config.Msi` 的回滚备份收尾阶段报“无法设置文件安全权限，错误 5”（错误 1926）。本机已通过把程序迁到 `%LOCALAPPDATA%\Programs\DeskFences` 解决：卸载旧版本后，H 盘旧文件被移除，随后两次真实覆盖安装均无 1926。不要修改整个数据盘的权限来规避此提示。`DISABLEROLLBACK` 属性及给 H 盘授予 `WDAC` 在本机均未消除问题。
+
+每次打包都生成新的 `ProductCode`。相同 `ProductCode` 的包会进入维护模式并跳过文件安装，即使修改版本号也不会覆盖文件。更高版本覆盖安装，重复安装同一版本也会替换上一个包。低版本安装会被拦截。打包采用三段版本号。旧版本在新文件写入后移除。 [WiX 覆盖升级行为](https://docs.firegiant.com/wix/schema/wxs/majorupgrade/)
 
 本机 Windows 11 隔离安装覆盖首装、升级、同版本覆盖、降级拦截、卸载和重装。布局、快照、快捷键与便签测试文件逐字节保持一致。注入文件写入后、产品注册前的故障时恢复了旧版本。注入更晚的故障后，Windows Installer 在回滚产品注册时报告注册表权限错误，可能留下重复安装记录，纳入干净系统的发布验收。
 
@@ -220,10 +222,11 @@ if (!(Test-Path -LiteralPath 'build/packaging/tools/wix.exe')) {
 $env:DOTNET_ROLL_FORWARD = 'Major'
 & build/packaging/tools/wix.exe extension add WixToolset.UI.wixext/5.0.2
 $deskFencesBinary = (Resolve-Path -LiteralPath 'build/DeskFences.exe').Path
+$productCode = [guid]::NewGuid().ToString().ToUpperInvariant()
 & build/packaging/tools/wix.exe build packaging/DeskFences.wxs -arch x64 `
-    -d "AppBinary=$deskFencesBinary" -d ReleaseVersion=0.10.29 `
-    -ext WixToolset.UI.wixext -culture zh-CN -pdbtype none `
-    -o build/packaging/DeskFences-0.10.29-x64.msi
+    -d "AppBinary=$deskFencesBinary" -d ReleaseVersion=0.10.46 `
+    -d "ProductCode=$productCode" -ext WixToolset.UI.wixext -culture zh-CN -pdbtype none `
+    -o build/packaging/DeskFences-0.10.46-x64.msi
 ```
 
 ### x64 绿色版

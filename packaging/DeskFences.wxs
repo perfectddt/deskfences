@@ -9,9 +9,12 @@
   <?ifndef BinaryComponentGuid ?>
     <?define BinaryComponentGuid = "2EF7B3FF-01EC-48A2-AC8E-42F1B507C255" ?>
   <?endif ?>
+  <?ifndef ProductCode ?>
+    <?define ProductCode = "*" ?>
+  <?endif ?>
 
-  <Package Name="$(AppName)" Manufacturer="DeskFences" Language="2052"
-           Version="$(ReleaseVersion)" UpgradeCode="$(UpgradeCode)" Scope="perUser">
+  <Package Name="$(AppName)" Manufacturer="DeskFences" Language="2052" Codepage="936"
+           ProductCode="$(ProductCode)" Version="$(ReleaseVersion)" UpgradeCode="$(UpgradeCode)" Scope="perUser">
     <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="已安装更新版本的 [ProductName]。" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
@@ -22,7 +25,7 @@
                       Key="Software\$(AppName)\Installer" Name="InstallLocation" />
     </Property>
     <SetProperty Id="INSTALLFOLDER" Value="[PREVIOUSINSTALLFOLDER]" After="AppSearch" Sequence="both"
-                 Condition="PREVIOUSINSTALLFOLDER" />
+                 Condition="PREVIOUSINSTALLFOLDER AND NOT INSTALLFOLDER" />
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="UserPrograms" Name="Programs">
@@ -68,7 +71,7 @@
       </Dialog>
     </UI>
     <InstallUISequence>
-      <Show Dialog="DeskFencesLocation" After="CostFinalize" Condition="NOT Installed AND NOT PREVIOUSINSTALLFOLDER" />
+      <Show Dialog="DeskFencesLocation" After="CostFinalize" Condition="NOT Installed" />
     </InstallUISequence>
   </Package>
 </Wix>

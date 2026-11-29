@@ -27,6 +27,7 @@ enum class Corners : std::uint32_t { Square, Rounded, Continuous };
 enum class SortBy : std::uint32_t { None, Name, Size, Type, Created, Modified, Added, Opened };
 enum class ItemView : std::uint32_t { List, Details, Tiles, Content };
 enum class RollupMotion : std::uint32_t { Linear, EaseOut, EaseIn, Smooth };
+enum class FenceType : std::uint32_t { Files, Todo };
 
 struct ItemStyle {
     COLORREF color = systemFenceColor;
@@ -100,6 +101,7 @@ struct FenceState {
     bool activeTab = false;
     std::uint32_t tabOrder = 0;
     std::uint32_t desktopPage = 0;
+    std::vector<std::uint32_t> mirroredPages;
     std::vector<DisplayPlacement> placements;
     Appearance appearance;
     std::wstring managedFolder;
@@ -109,6 +111,7 @@ struct FenceState {
     std::wstring portalFolder;
     bool maximized = false;
     bool minimized = false;
+    FenceType type = FenceType::Files;
 };
 
 struct Session {

@@ -41,12 +41,13 @@ HWND FindIconList() {
     return view ? FindWindowExW(view, nullptr, L"SysListView32", nullptr) : nullptr;
 }
 
-void PlaceAboveHost(HWND host, std::span<const HWND> windows) {
+void PlaceAboveHost(HWND host, std::span<const HWND> windows, bool redraw) {
+    const UINT flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+        (redraw ? 0 : SWP_NOREDRAW);
     if (!host || !IsWindow(host)) {
         for (const auto window : windows) {
             if (IsWindowVisible(window)) {
-                SetWindowPos(window, HWND_BOTTOM, 0, 0, 0, 0,
-                             SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                SetWindowPos(window, HWND_BOTTOM, 0, 0, 0, 0, flags);
             }
         }
         return;
@@ -63,8 +64,7 @@ void PlaceAboveHost(HWND host, std::span<const HWND> windows) {
     }
     for (const HWND window : windows) {
         if (IsWindowVisible(window) && !IsIconic(window) &&
-            SetWindowPos(window, above, 0, 0, 0, 0,
-                         SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)) {
+            SetWindowPos(window, above, 0, 0, 0, 0, flags)) {
             above = window;
         }
     }

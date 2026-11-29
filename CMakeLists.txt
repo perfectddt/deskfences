@@ -5,7 +5,7 @@ add_executable(DeskFences WIN32 src/main.cpp src/app_icon.rc src/appearance.cpp 
     src/color_picker.cpp src/color_picker.rc
     src/desktop_monitor.cpp src/desktop_picker.cpp src/desktop_placement.cpp src/desktop_rule.cpp src/dialog_style.cpp
     src/desktop_picker.rc src/rule_store.cpp src/fence_icons.cpp src/fence_search.cpp src/layout.cpp src/peek_shortcut.cpp src/peek_shortcut.rc
-    src/plugin_store.cpp src/plugins.cpp src/plugins.rc src/org_tasks.cpp
+    src/plugin_store.cpp src/plugins.cpp src/plugins.rc src/org_tasks.cpp src/todo_tasks.cpp
     src/portal.cpp src/portal_drop.cpp src/fence_files.cpp src/shell_menu.cpp src/shell_menu.rc
     src/snapshots.cpp src/snapshots.rc src/wallpaper.cpp src/wallpaper.rc src/settings.cpp src/settings.rc
     src/desktop_pages.cpp src/desktop_pages.rc src/organizer.cpp src/organizer.rc
@@ -25,7 +25,7 @@ add_executable(Settings-UI-QA WIN32 build/settings-ui-qa.cpp src/appearance.cpp 
     src/color_picker.cpp src/color_picker.rc
     src/desktop_monitor.cpp src/desktop_picker.cpp src/desktop_placement.cpp src/desktop_rule.cpp src/dialog_style.cpp
     src/desktop_picker.rc src/rule_store.cpp src/fence_icons.cpp src/layout.cpp src/peek_shortcut.cpp src/peek_shortcut.rc
-    src/plugin_store.cpp src/plugins.cpp src/plugins.rc src/org_tasks.cpp src/fence_search.cpp src/fence_files.cpp src/shell_menu.cpp src/shell_menu.rc
+    src/plugin_store.cpp src/plugins.cpp src/plugins.rc src/org_tasks.cpp src/todo_tasks.cpp src/fence_search.cpp src/fence_files.cpp src/shell_menu.cpp src/shell_menu.rc
     src/snapshots.cpp src/snapshots.rc src/wallpaper.cpp src/wallpaper.rc src/settings.cpp src/settings.rc
     src/desktop_pages.cpp src/desktop_pages.rc src/organizer.cpp src/organizer.rc
     src/appearance_templates.cpp src/appearance_templates.rc src/item_selection.cpp src/menu_style.cpp
