@@ -12,13 +12,25 @@ add_executable(DeskFences WIN32 src/main.cpp src/app_icon.rc src/appearance.cpp 
     src/appearance_templates.cpp src/appearance_templates.rc src/item_selection.cpp src/menu_style.cpp
     src/ui_theme.cpp src/ui_theme_editor.cpp src/ui_theme.rc)
 set_property(SOURCE src/app_icon.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/deskfences.ico")
-set_property(SOURCE src/plugins.rc APPEND PROPERTY OBJECT_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/notes.ini" "${CMAKE_CURRENT_SOURCE_DIR}/plugins/fence-search.ini")
 target_include_directories(DeskFences PRIVATE $<$<COMPILE_LANGUAGE:RC>:${CMAKE_CURRENT_SOURCE_DIR}/src>)
 target_compile_features(DeskFences PRIVATE cxx_std_20)
 target_compile_definitions(DeskFences PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX WINVER=0x0A00 _WIN32_WINNT=0x0A00)
 target_link_libraries(DeskFences PRIVATE user32 gdi32 dwmapi shell32 ole32 uuid comctl32 comdlg32 windowscodecs uxtheme msimg32)
+
+add_library(DeskFencesTodo SHARED plugins/todo/todo_plugin.cpp src/org_tasks.cpp src/todo_tasks.cpp src/plugin_store.cpp)
+target_compile_features(DeskFencesTodo PRIVATE cxx_std_20)
+target_compile_definitions(DeskFencesTodo PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+target_include_directories(DeskFencesTodo PRIVATE src)
+target_link_libraries(DeskFencesTodo PRIVATE user32 gdi32 shell32 ole32 uuid comctl32)
+set_target_properties(DeskFencesTodo PROPERTIES OUTPUT_NAME DeskFences.Todo PREFIX "" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+if(MSVC)
+    target_compile_options(DeskFencesTodo PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4;/utf-8>)
+elseif(MINGW)
+    target_compile_options(DeskFencesTodo PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>)
+    target_link_options(DeskFencesTodo PRIVATE -static)
+endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/build/settings-ui-qa.cpp")
 add_executable(Settings-UI-QA WIN32 build/settings-ui-qa.cpp src/appearance.cpp src/appearance.rc src/desktop_catalog.cpp
@@ -169,4 +181,32 @@ if(BUILD_TESTING)
         target_compile_options(DeskFencesOrgTasksTest PRIVATE /utf-8)
     endif()
     add_test(NAME OrgTasks COMMAND DeskFencesOrgTasksTest)
+
+    add_executable(DeskFencesTodoPluginTest tests/todo_plugin_test.cpp
+        src/plugins.cpp src/plugins.rc src/plugin_store.cpp src/org_tasks.cpp src/todo_tasks.cpp
+        src/fence_search.cpp src/dialog_style.cpp src/ui_theme.cpp)
+    target_compile_features(DeskFencesTodoPluginTest PRIVATE cxx_std_20)
+    target_compile_definitions(DeskFencesTodoPluginTest PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
+        UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+    target_include_directories(DeskFencesTodoPluginTest PRIVATE src)
+    target_link_libraries(DeskFencesTodoPluginTest PRIVATE user32 gdi32 shell32 ole32 uuid comctl32 comdlg32 dwmapi uxtheme psapi)
+    add_dependencies(DeskFencesTodoPluginTest DeskFencesTodo)
+    if(MSVC)
+        target_compile_options(DeskFencesTodoPluginTest PRIVATE /utf-8)
+    elseif(MINGW)
+        target_link_options(DeskFencesTodoPluginTest PRIVATE -static)
+    endif()
+    add_test(NAME TodoPluginUI COMMAND DeskFencesTodoPluginTest)
+    set_tests_properties(TodoPluginUI PROPERTIES TIMEOUT 60)
+
+    add_executable(DeskFencesTodoTasksTest tests/todo_tasks_test.cpp src/todo_tasks.cpp)
+    target_compile_features(DeskFencesTodoTasksTest PRIVATE cxx_std_20)
+    target_compile_definitions(DeskFencesTodoTasksTest PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
+        UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+    target_include_directories(DeskFencesTodoTasksTest PRIVATE src)
+    target_link_libraries(DeskFencesTodoTasksTest PRIVATE user32 gdi32)
+    if(MSVC)
+        target_compile_options(DeskFencesTodoTasksTest PRIVATE /utf-8)
+    endif()
+    add_test(NAME TodoTasks COMMAND DeskFencesTodoTasksTest)
 endif()

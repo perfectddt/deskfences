@@ -127,7 +127,7 @@ std::vector<Package> Store::Installed() const {
         if (item->path().extension() == L".ini") {
             const auto data = ReadFile(item->path(), maxManifestBytes);
             auto manifest = data ? Parse(*data) : std::nullopt;
-            if (manifest && !IsBundled(manifest->id) &&
+            if (manifest &&
                 PathFor(root_, L"installed", manifest->id, L".ini").filename() == item->path().filename()) {
                 result.push_back(std::move(*manifest));
             }
@@ -140,7 +140,6 @@ std::vector<Package> Store::Installed() const {
 InstallResult Store::Install(std::string_view content, bool replace) const {
     const auto package = Parse(content);
     if (!package) return InstallResult::Invalid;
-    if (IsBundled(package->id)) return InstallResult::BundledId;
     if (root_.empty()) return InstallResult::WriteFailed;
     const auto file = PathFor(root_, L"installed", package->id, L".ini");
     std::error_code error;
@@ -169,7 +168,7 @@ bool Store::SetEnabled(std::string_view id, bool enabled) const {
 }
 
 bool Store::Uninstall(std::string_view id) const {
-    if (root_.empty() || IsBundled(id) || !ValidId(id) || !SetEnabled(id, false)) return false;
+    if (root_.empty() || !ValidId(id) || !SetEnabled(id, false)) return false;
     std::error_code error;
     return std::filesystem::remove(PathFor(root_, L"installed", id, L".ini"), error) && !error;
 }

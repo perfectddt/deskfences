@@ -872,6 +872,14 @@ void CloseDialogsForExit() {
     }
 }
 
+INT_PTR ShowDialogTemplate(HINSTANCE instance, const DLGTEMPLATE* resource, HWND owner, DLGPROC procedure, LPARAM data) {
+    if (closingDialogs) return IDCANCEL;
+    if (!pageHost && owner && (GetWindowLongPtrW(owner, GWL_STYLE) & WS_CHILD))
+        owner = GetAncestor(owner, GA_ROOT);
+    DialogEntry entry{procedure, data};
+    return DialogBoxIndirectParamW(instance, resource, owner, StartDialog, reinterpret_cast<LPARAM>(&entry));
+}
+
 INT_PTR ShowDialog(HINSTANCE instance, LPCWSTR resource, HWND owner, DLGPROC procedure, LPARAM data) {
     if (closingDialogs) return IDCANCEL;
     if (!pageHost && owner && (GetWindowLongPtrW(owner, GWL_STYLE) & WS_CHILD))

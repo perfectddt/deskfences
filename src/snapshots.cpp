@@ -12,7 +12,9 @@
 #include <algorithm>
 #include <array>
 #include <cwchar>
+#include <fstream>
 #include <set>
+#include <vector>
 
 namespace snapshots {
 namespace {
@@ -379,6 +381,9 @@ INT_PTR CALLBACK ManagerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lP
         SendDlgItemMessageW(dialog,IDC_SNAPSHOT_LIST,LB_SETITEMHEIGHT,0,MulDiv(210,dpi,96));
         SendDlgItemMessageW(dialog,IDC_SNAPSHOT_LIST,LB_SETCOLUMNWIDTH,MulDiv(245,dpi,96),0);
         SendDlgItemMessageW(dialog,IDC_SNAPSHOT_SEARCH,EM_SETLIMITTEXT,120,0);
+        const auto automation = LoadAutomation(manager->layoutFile);
+        CheckDlgButton(dialog, IDC_SNAPSHOT_DAILY, automation.daily ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(dialog, IDC_SNAPSHOT_CHANGE, automation.onChange ? BST_CHECKED : BST_UNCHECKED);
         Refresh(dialog, *manager);
         return TRUE;
     }
@@ -441,6 +446,16 @@ INT_PTR CALLBACK ManagerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lP
     case IDC_SNAPSHOT_SAVE:
         SaveCurrent(dialog, *manager);
         return TRUE;
+    case IDC_SNAPSHOT_DAILY:
+    case IDC_SNAPSHOT_CHANGE: {
+        auto automation = LoadAutomation(manager->layoutFile);
+        if (LOWORD(wParam) == IDC_SNAPSHOT_DAILY)
+            automation.daily = IsDlgButtonChecked(dialog, IDC_SNAPSHOT_DAILY) == BST_CHECKED;
+        else automation.onChange = IsDlgButtonChecked(dialog, IDC_SNAPSHOT_CHANGE) == BST_CHECKED;
+        SetDlgItemTextW(dialog, IDC_SNAPSHOT_STATUS, SaveAutomation(manager->layoutFile, automation)
+            ? L"已保存自动快照设置。" : L"无法保存自动快照设置。");
+        return TRUE;
+    }
     case IDC_SNAPSHOT_RESTORE:
         if (manager->selected && MessageBoxW(dialog,
                 L"恢复这份布局？当前布局会另存为恢复前快照。",
@@ -491,6 +506,65 @@ bool SaveRecovery(const std::filesystem::path& layoutFile, const layout::State& 
         }
     }
     return false;
+}
+
+namespace {
+std::filesystem::path AutomationFile(const std::filesystem::path& layoutFile) {
+    return layoutFile.parent_path() / (layoutFile.stem().native() + L"-snapshot-auto.txt");
+}
+
+void PruneAutomatic(const std::filesystem::path& layoutFile, std::wstring_view kind, std::size_t keep) {
+    const auto directory = layoutFile.parent_path() / (layoutFile.stem().native() + L"-snapshots");
+    const auto needle = L"snapshot-" + std::wstring(kind);
+    std::vector<std::filesystem::directory_entry> files;
+    std::error_code error;
+    for (std::filesystem::directory_iterator item(directory, error), end; !error && item != end; item.increment(error)) {
+        if (item->path().extension() == L".bin" && item->path().filename().native().starts_with(needle))
+            files.push_back(*item);
+    }
+    std::sort(files.begin(), files.end(), [](const auto& left, const auto& right) {
+        std::error_code timeError;
+        return left.last_write_time(timeError) > right.last_write_time(timeError);
+    });
+    for (std::size_t index = keep; index < files.size(); ++index) {
+        std::filesystem::remove(files[index].path(), error);
+        auto image = files[index].path();
+        std::filesystem::remove(image.replace_extension(L".bmp"), error);
+    }
+}
+}
+
+Automation LoadAutomation(const std::filesystem::path& layoutFile) {
+    Automation result;
+    std::ifstream input(AutomationFile(layoutFile));
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "daily=1") result.daily = true;
+        else if (line == "daily=0") result.daily = false;
+        else if (line == "change=1") result.onChange = true;
+        else if (line == "change=0") result.onChange = false;
+    }
+    return result;
+}
+
+bool SaveAutomation(const std::filesystem::path& layoutFile, const Automation& automation) {
+    if (layoutFile.empty()) return false;
+    std::ofstream output(AutomationFile(layoutFile), std::ios::binary | std::ios::trunc);
+    output << (automation.daily ? "daily=1\n" : "daily=0\n")
+           << (automation.onChange ? "change=1\n" : "change=0\n");
+    return static_cast<bool>(output);
+}
+
+bool SaveAutomatic(const std::filesystem::path& layoutFile, const layout::State& state, std::wstring_view name) {
+    const auto file = FileForName(layoutFile, name);
+    if (!file) return false;
+    std::error_code error;
+    if (std::filesystem::exists(*file, error)) return !error;
+    if (!layout::Save(*file, state)) return false;
+    if (name.starts_with(L"变动")) PruneAutomatic(layoutFile, L"变动", 30);
+    if (name.starts_with(L"每日")) PruneAutomatic(layoutFile, L"每日", 30);
+    return true;
 }
 
 std::optional<layout::State> OpenManager(HINSTANCE instance, HWND owner,

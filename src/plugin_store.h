@@ -12,10 +12,6 @@ inline constexpr std::size_t maxTextLength = 65536;
 inline constexpr std::string_view bundledNotesId = "notes";
 inline constexpr std::string_view bundledSearchId = "fence-search";
 
-inline bool IsBundled(std::string_view id) {
-    return id == bundledNotesId || id == bundledSearchId;
-}
-
 enum class PanelKind { Text, FenceSearch };
 
 struct Package {
@@ -29,7 +25,7 @@ struct Package {
 std::optional<Package> Parse(std::string_view manifest);
 std::optional<std::string> ReadFile(const std::filesystem::path& file, std::size_t limit);
 
-enum class InstallResult { Success, Invalid, BundledId, ConfirmationNeeded, Older, WriteFailed };
+enum class InstallResult { Success, Invalid, ConfirmationNeeded, Older, WriteFailed };
 
 class Store {
 public:

@@ -58,12 +58,12 @@ int main() {
         auto manifest = Manifest("work", 1);
         const auto package = plugins::Parse("\xef\xbb\xbf" + manifest);
         Expect(package && package->name == L"工作便签", "UTF-8 BOM and Chinese labels");
-        Expect(store.Install(Manifest("notes", 1)) == InstallResult::BundledId, "reserved bundled ID");
+        Expect(store.Install(Manifest("notes", 1)) == InstallResult::Success, "notes imports from an external manifest");
         const auto search = Manifest("fence-search", 1, "fence-search");
         const auto bundledSearch = plugins::Parse(search);
-        Expect(bundledSearch && bundledSearch->panel == plugins::PanelKind::FenceSearch, "bundled search panel");
-        Expect(store.Install(search) == InstallResult::BundledId &&
-               store.Install(Manifest("fence-search", 1)) == InstallResult::BundledId, "protect built-in search ID");
+        Expect(bundledSearch && bundledSearch->panel == plugins::PanelKind::FenceSearch, "imported search panel");
+        Expect(store.Install(search) == InstallResult::Success && store.Uninstall("notes") &&
+               store.Uninstall("fence-search"), "imported plugins can be removed");
         Expect(store.Install(Manifest("work", 1, "fence-search")) == InstallResult::Invalid, "external panels stay declarative");
         Expect(store.Install(Manifest("../work", 1)) == InstallResult::Invalid, "invalid ID");
         Expect(store.Install(Manifest("work", 1, "exe")) == InstallResult::Invalid, "unsupported panel");

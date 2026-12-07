@@ -72,9 +72,13 @@ DeskBox 的文件格子可以绑定现有目录，也可以使用托管目录。
 
 ## 插件接口与扩展计划
 
-**当前原型**　围栏菜单和系统托盘均提供「插件管理」。内置便签默认停用，启用后可按需打开独立文本面板。API 1 接受本地 UTF-8 `.ini` 清单，字段为 `id`、`name`、`description`、`api=1`、`version`（正整数）和 `panel=text`。每个插件按布局和 ID 保存状态与文本，停用、更新和卸载均保留文本，重装后可以恢复。插件管理关闭后释放界面和清单列表，宿主待机时无需为文本插件启动额外进程或计时器。
+**当前原型**　围栏菜单和系统托盘均提供「插件管理」。程序不随安装包预装插件。「安装本地插件」选择导出 `DeskFencesTodoLoad` 的 DLL，复制为程序旁的 `DeskFences.Todo.dll`。已打开的待办围栏会立刻改用插件界面，待办数据保留。
 
-内置「围栏搜索」默认停用。启用后，按文件名或文件夹名搜索当前布局的所有围栏（含其他桌面页和未选中的标签）及门户中已载入的目录项。结果显示来源围栏和原路径，支持直接打开。每次搜索最多显示 200 项，关闭面板后释放结果。索引、全盘搜索、递归扫描门户和通用搜索提供器接口留待后续版本。
+插件管理里的清单列表仍接受已导入的 UTF-8 `.ini`，字段为 `id`、`name`、`description`、`api=1`、`version`（正整数）和 `panel=text`。文本与搜索插件按布局和 ID 保存状态，停用、更新和卸载均保留文本。
+
+「围栏搜索」作为可导入插件，默认不安装。导入并启用后，按文件名或文件夹名搜索当前布局的所有围栏（含其他桌面页和未选中的标签）及门户中已载入的目录项。结果显示来源围栏和原路径，支持直接打开。每次搜索最多显示 200 项，关闭面板后释放结果。索引、全盘搜索、递归扫描门户和通用搜索提供器接口留待后续版本。
+
+待办围栏在没有已安装的 `DeskFences.Todo.dll` 时使用程序内置界面。从插件管理安装该 DLL 后，同一围栏改由插件绘制。
 
 1.0 同时交付插件管理器和两个可选的官方插件。先用便签及围栏搜索验证同一份接口，覆盖有状态面板与搜索提供器两种用途。用户可在设置中安装、启停、更新或卸载插件。
 
@@ -205,7 +209,7 @@ ctest --test-dir build --output-on-failure
 
 ### x64 预览安装包
 
-`DeskFences-0.10.46-x64.msi` 为当前用户安装应用，安装时可选择可写目录，默认是 `%LOCALAPPDATA%\Programs\DeskFences`；已有安装默认沿用旧目录。Windows 开始菜单会添加入口。MSI 内含完整程序，安装时可以离线。升级或卸载前请通过托盘退出 DeskFences。卸载入口在「设置 → 应用 → 已安装的应用」，布局、快照、Peek 快捷键和插件数据保留在 `%LOCALAPPDATA%\DeskFences`。预览包当前尚未签名。
+`DeskFences-1.0.0-x64.msi` 为当前用户安装应用，安装时可选择可写目录，默认是 `%LOCALAPPDATA%\Programs\DeskFences`；已有安装默认沿用旧目录。Windows 开始菜单会添加入口。MSI 只含主程序，不附带插件；待办与搜索清单从插件管理外部导入。安装时可以离线。升级或卸载前请通过托盘退出 DeskFences。卸载入口在「设置 → 应用 → 已安装的应用」，布局、快照、Peek 快捷键和插件数据保留在 `%LOCALAPPDATA%\DeskFences`。预览包当前尚未签名。
 
 若程序位于非系统盘，本机 Windows Installer 替换文件时可能在 `Config.Msi` 的回滚备份收尾阶段报“无法设置文件安全权限，错误 5”（错误 1926）。本机已通过把程序迁到 `%LOCALAPPDATA%\Programs\DeskFences` 解决：卸载旧版本后，H 盘旧文件被移除，随后两次真实覆盖安装均无 1926。不要修改整个数据盘的权限来规避此提示。`DISABLEROLLBACK` 属性及给 H 盘授予 `WDAC` 在本机均未消除问题。
 
@@ -224,9 +228,9 @@ $env:DOTNET_ROLL_FORWARD = 'Major'
 $deskFencesBinary = (Resolve-Path -LiteralPath 'build/DeskFences.exe').Path
 $productCode = [guid]::NewGuid().ToString().ToUpperInvariant()
 & build/packaging/tools/wix.exe build packaging/DeskFences.wxs -arch x64 `
-    -d "AppBinary=$deskFencesBinary" -d ReleaseVersion=0.10.46 `
+    -d "AppBinary=$deskFencesBinary" -d ReleaseVersion=1.0.0 `
     -d "ProductCode=$productCode" -ext WixToolset.UI.wixext -culture zh-CN -pdbtype none `
-    -o build/packaging/DeskFences-0.10.46-x64.msi
+    -o build/packaging/DeskFences-1.0.0-x64.msi
 ```
 
 ### x64 绿色版

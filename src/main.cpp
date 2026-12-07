@@ -5,6 +5,7 @@
 #include <commctrl.h>
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <shobjidl.h>
 
 #include "app_icon_ids.h"
 #include "appearance.h"
@@ -17,7 +18,7 @@
 #include "fence_icons.h"
 #include "peek_shortcut.h"
 #include "plugins.h"
-#include "plugin_store.h"
+#include "org_tasks.h"
 #include "portal.h"
 #include "portal_drop.h"
 #include "snapshots.h"
@@ -25,6 +26,8 @@
 #include "settings.h"
 #include "shell_menu.h"
 #include "text_match.h"
+#include "plugin_store.h"
+#include "todo_plugin_api.h"
 #include "desktop_pages.h"
 #include "fence_files.h"
 #include "organizer.h"
@@ -37,10 +40,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
+#include <new>
 #include <string>
 #include <set>
 #include <utility>
@@ -83,6 +88,9 @@ constexpr int dataFolderId = 138;
 constexpr int organizeTrayId = 139;
 constexpr int todoCreateId = 140;
 constexpr int snapId = 141;
+constexpr int autoArrangeId = 142;
+constexpr int firstSpecialIconId = 1700;
+constexpr int firstShellFolderId = 1800;
 constexpr int firstSortId = 430;
 constexpr int reverseSortId = 438;
 constexpr int firstViewId = 450;
@@ -95,16 +103,9 @@ constexpr int previewPaneId = 491;
 constexpr int extensionsId = 492;
 constexpr int compactId = 493;
 constexpr int settingsId = 605;
-constexpr int todoAllId = 150;
-constexpr int todoTodayId = 151;
-constexpr int todoImportantId = 152;
-constexpr int todoDoneId = 153;
-constexpr int todoClearId = 154;
-constexpr int todoDraftId = 155;
 constexpr int openFilesId = 606;
 constexpr int aboutId = 607;
-constexpr int todoSettingsId = 608;
-constexpr wchar_t appVersion[] = L"0.10.46";
+constexpr wchar_t appVersion[] = L"1.0.3";
 constexpr UINT firstMoveDisplayId = 3200;
 constexpr std::array gridSizes{0u, 24u, 40u, 64u, 96u};
 constexpr int firstTabDestinationId = 2000;
@@ -138,6 +139,9 @@ constexpr UINT_PTR ruleDebounceTimer = 3;
 constexpr UINT_PTR ruleReadTimer = 4;
 constexpr UINT_PTR topologyTimer = 5;
 constexpr UINT_PTR trayRetryTimer = 6;
+constexpr UINT_PTR snapshotDailyTimer = 15;
+constexpr UINT_PTR snapshotChangeTimer = 16;
+constexpr UINT_PTR showDesktopTimer = 17;
 constexpr UINT trayIconId = 1;
 constexpr wchar_t fenceClass[] = L"DeskFences.Prototype";
 constexpr wchar_t trayClass[] = L"DeskFences.Tray";
@@ -188,19 +192,13 @@ struct Fence {
     RECT preferredBounds{};
     std::wstring title;
     layout::FenceType type = layout::FenceType::Files;
-    std::vector<todo::Item> todoItems;
-    std::vector<std::size_t> todoVisible;
-    todo::View todoView = todo::View::All;
-    todo::Settings todoSettings;
-    bool todoOrg = false;
-    bool todoMissing = false;
-    bool todoLimited = false;
-    HWND todoDraft = nullptr;
-    std::array<HWND, 4> todoViews{};
-    HWND todoClear = nullptr;
+    HMODULE todoPluginModule = nullptr;
+    const DeskFencesTodoPlugin* todoPlugin = nullptr;
+    HWND todoPluginView = nullptr;
     std::filesystem::path portalRoot;
     std::filesystem::path managedFolder;
     std::set<std::wstring> desktopItems;
+    std::vector<std::wstring> shelvedItems;
     bool fileDropRegistered = false;
     bool headerDropRegistered = false;
     std::wstring dragHint;
@@ -270,6 +268,7 @@ struct Fence {
     bool menuOpen = false;
     bool ownMenu = false;
     bool sizingFrame = false;
+    bool holdingDesktop = false;
     RECT moveOrigin{};
     POINT moveGrab{};
     bool moveSnappedX = false;
@@ -282,6 +281,8 @@ struct Fence {
 bool TodoFence(const Fence& fence) {
     return fence.type == layout::FenceType::Todo;
 }
+
+struct DesktopVisibility;
 
 struct Application {
     HINSTANCE instance = nullptr;
@@ -307,6 +308,12 @@ struct Application {
     LRESULT desktopIconCount = -1;
     std::set<std::wstring> suppressedDesktopItems;
     HWINEVENTHOOK foregroundHook = nullptr;
+    HWINEVENTHOOK minimizeHook = nullptr;
+    HWINEVENTHOOK cloakHook = nullptr;
+    IAppVisibility* appVisibility = nullptr;
+    DWORD appVisibilityCookie = 0;
+    DesktopVisibility* visibilitySink = nullptr;
+    ULONGLONG showDesktopUntil = 0;
     bool desktopPickerOpen = false;
     bool pluginsOpen = false;
     desktop::Registrations ruleWatches{};
@@ -334,12 +341,86 @@ struct Application {
     bool movingFiles = false;
     HWND fileDragSource = nullptr;
     bool organizerEnabled = false;
+    bool organizeAllPending = false;
+    bool autoArrange = true;
+    bool autoArrangeKnown = false;
+    bool snapshotDaily = false;
+    bool snapshotOnChange = false;
+    bool savingSnapshot = false;
     std::vector<organizer::Plan> organizingPlans;
     std::optional<layout::State> pendingRestore;
     HWND pendingDissolve = nullptr;
     icons::Cache iconCache;
     std::map<HMONITOR, std::shared_ptr<wallpaper::Backdrop>> backdrops;
 };
+
+void WatchShowDesktop(Application& app) {
+    if (!app.tray || !app.desktopMode || (app.fencesHidden && !app.peeking)) return;
+    app.showDesktopUntil = GetTickCount64() + 8000;
+    SetTimer(app.tray, showDesktopTimer, 200, nullptr);
+}
+
+struct DesktopVisibility final : IAppVisibilityEvents {
+    explicit DesktopVisibility(Application& owner) : owner(owner) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** object) override {
+        if (!object) return E_POINTER;
+        if (IsEqualIID(id, IID_IUnknown) || IsEqualIID(id, IID_IAppVisibilityEvents)) {
+            *object = static_cast<IAppVisibilityEvents*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *object = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = --refs;
+        if (!left) delete this;
+        return left;
+    }
+    HRESULT STDMETHODCALLTYPE AppVisibilityOnMonitorChanged(
+        HMONITOR, MONITOR_APP_VISIBILITY, MONITOR_APP_VISIBILITY current) override {
+        if (current == MAV_NO_APP_VISIBLE) WatchShowDesktop(owner);
+        if (owner.tray) PostMessageW(owner.tray, desktopSync, 0, 0);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE LauncherVisibilityChange(WINBOOL) override { return S_OK; }
+    Application& owner;
+    ULONG refs = 1;
+};
+
+void StartDesktopVisibility(Application& app) {
+    if (app.appVisibility) return;
+    if (FAILED(CoCreateInstance(CLSID_AppVisibility, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&app.appVisibility)))) return;
+    app.visibilitySink = new (std::nothrow) DesktopVisibility(app);
+    if (!app.visibilitySink ||
+        FAILED(app.appVisibility->Advise(app.visibilitySink, &app.appVisibilityCookie))) {
+        if (app.visibilitySink) {
+            app.visibilitySink->Release();
+            app.visibilitySink = nullptr;
+        }
+        app.appVisibility->Release();
+        app.appVisibility = nullptr;
+        app.appVisibilityCookie = 0;
+    }
+}
+
+void StopDesktopVisibility(Application& app) {
+    if (app.appVisibility && app.appVisibilityCookie) {
+        app.appVisibility->Unadvise(app.appVisibilityCookie);
+        app.appVisibilityCookie = 0;
+    }
+    if (app.appVisibility) {
+        app.appVisibility->Release();
+        app.appVisibility = nullptr;
+    }
+    if (app.visibilitySink) {
+        auto* sink = app.visibilitySink;
+        app.visibilitySink = nullptr;
+        sink->Release();
+    }
+}
 
 HWND desktopSignalWindow = nullptr;
 
@@ -442,27 +523,71 @@ void SharePlacement(Fence& source, bool record = true) {
 }
 
 void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
-    if (desktopSignalWindow) {
-        PostMessageW(desktopSignalWindow, desktopSync, 0, 0);
+    if (!desktopSignalWindow) return;
+    // Moving a fence runs inside the settings dialog loop. Posting work back onto
+    // that same queue waits behind the move and the window stops following the cursor.
+    if (auto* app = reinterpret_cast<Application*>(GetWindowLongPtrW(desktopSignalWindow, GWLP_USERDATA));
+        app && std::any_of(app->fences.begin(), app->fences.end(),
+            [](const auto& fence) { return fence->sizingFrame; })) return;
+    PostMessageW(desktopSignalWindow, desktopSync, 0, 0);
+}
+
+void CALLBACK DesktopKept(HWINEVENTHOOK, DWORD, HWND window, LONG object, LONG, DWORD, DWORD) {
+    if (!desktopSignalWindow || !window || object != OBJID_WINDOW) return;
+    wchar_t name[64]{};
+    if (!GetClassNameW(window, name, 64) || lstrcmpW(name, fenceClass) != 0) return;
+    if (auto* app = reinterpret_cast<Application*>(GetWindowLongPtrW(desktopSignalWindow, GWLP_USERDATA))) {
+        WatchShowDesktop(*app);
     }
+    PostMessageW(desktopSignalWindow, desktopSync, 0, 0);
+}
+
+bool KeepFenceVisible(const Fence& fence) {
+    return fence.app.desktopMode && (!fence.app.fencesHidden || fence.app.peeking) &&
+        IsSelectedFence(fence) && IsOnCurrentPage(fence);
+}
+
+bool FenceIsCloaked(HWND window) {
+    DWORD cloaked = 0;
+    return SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
+}
+
+void PositionFence(Fence& fence, RECT bounds, bool redraw);
+
+void ShowFenceAtDesktopDepth(Fence& fence);
+
+bool FenceNeedsReveal(const Fence& fence) {
+    return IsIconic(fence.window) || !IsWindowVisible(fence.window) || FenceIsCloaked(fence.window) ||
+        desktop::CoveredByDesktop(fence.app.desktopHost, fence.window);
 }
 
 void SyncDesktop(Application& app, bool rediscover = false) {
-    if (app.desktopMode && (rediscover || !app.desktopHost || !IsWindow(app.desktopHost))) {
-        app.desktopHost = desktop::FindHost();
+    if (app.desktopMode) {
+        if (const HWND host = desktop::FindHost()) app.desktopHost = host;
+        else if (rediscover) app.desktopHost = nullptr;
     }
     const bool active = app.desktopMode;
     std::array<HWND, layout::maxFences> windows{};
     std::size_t count = 0;
+    const BOOL excludeFromPeek = active ? TRUE : FALSE;
     for (const auto& fence : app.fences) {
         desktop::SetToolWindow(fence->window, active);
+        DwmSetWindowAttribute(fence->window, DWMWA_EXCLUDED_FROM_PEEK, &excludeFromPeek, sizeof(excludeFromPeek));
         windows[count++] = fence->window;
+        if (!fence->sizingFrame && !fence->rollupAnimating && !fence->hoverExpanded &&
+            KeepFenceVisible(*fence) && FenceNeedsReveal(*fence)) {
+            ShowFenceAtDesktopDepth(*fence);
+        }
     }
     // Reordering while a move loop is active redraws the window and makes it flash.
+    // A modal settings dialog dispatches that loop, so stop before any further window work.
     if (std::any_of(app.fences.begin(), app.fences.end(),
             [](const auto& fence) {
                 return fence->sizingFrame || fence->rollupAnimating || fence->hoverExpanded;
             })) return;
+    if (active && !app.peeking && !app.fencesHidden && app.autoArrangeKnown) {
+        desktop::SetIconAutoArrange(app.autoArrange);
+    }
     if (active && !app.peeking && !app.fencesHidden && !app.settingsOpen && !app.appearanceOpen &&
         !app.snapshotsOpen && !app.pluginsOpen && !app.peekSettingsOpen && !app.desktopPickerOpen && !app.movingFiles) {
         POINT cursor{};
@@ -497,9 +622,31 @@ void SyncDesktop(Application& app, bool rediscover = false) {
     }
 }
 
-void ShowFenceAtDesktopDepth(const Fence& fence) {
-    SetWindowPos(fence.window, fence.app.pinned ? HWND_TOPMOST : HWND_BOTTOM, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+void ShowFenceAtDesktopDepth(Fence& fence) {
+    if (fence.holdingDesktop) return;
+    fence.holdingDesktop = true;
+    if (IsIconic(fence.window)) {
+        const auto style = GetWindowLongPtrW(fence.window, GWL_STYLE);
+        if (style & WS_MINIMIZE) SetWindowLongPtrW(fence.window, GWL_STYLE, style & ~WS_MINIMIZE);
+        RECT now{};
+        const bool parked = !GetWindowRect(fence.window, &now) || now.left <= -32000 || now.top <= -32000;
+        if (parked) PositionFence(fence, fence.preferredBounds, false);
+        ShowWindow(fence.window, SW_SHOWNOACTIVATE);
+    } else if (!IsWindowVisible(fence.window)) {
+        ShowWindow(fence.window, SW_SHOWNOACTIVATE);
+    }
+    if (FenceIsCloaked(fence.window)) {
+        const BOOL shown = FALSE;
+        DwmSetWindowAttribute(fence.window, DWMWA_CLOAK, &shown, sizeof(shown));
+    }
+    if (fence.app.pinned || fence.app.peeking) {
+        SetWindowPos(fence.window, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+    } else {
+        const HWND window = fence.window;
+        desktop::PlaceAboveHost(fence.app.desktopHost, std::span<const HWND>(&window, 1), false);
+    }
+    fence.holdingDesktop = false;
 }
 
 void ToggleDesktopMode(Application& app, HWND focus = nullptr) {
@@ -627,12 +774,35 @@ void ResizeFenceChildren(Fence& fence, bool redraw = true);
 void RefreshRollup(Fence& fence);
 void WarmItemIcons(Fence& fence);
 int RowHeight(const Fence& fence);
-void RefreshTodoItems(Fence& fence, bool reload = false);
-void SaveTodoItems(Fence& fence);
-void AddTodoItem(Fence& fence);
-void ToggleTodoItem(Fence& fence);
-void SetTodoControlsVisible(Fence& fence, bool visible);
+void EnsureTodoView(Fence& fence);
+void ReleaseTodoPlugins(Application& app);
+void CreateFenceFromTray(Application& app, HMONITOR monitor, bool todo = false);
+void LoadTodoPlugin(Fence& fence);
 bool PointerInsideRollup(const Fence& fence, POINT screen);
+
+constexpr UINT todoEditId = WM_APP + 80;
+constexpr UINT todoFocusId = WM_APP + 81;
+constexpr UINT todoReloadId = WM_APP + 82;
+
+void UpdateTodoCreationMenu(Fence& fence, bool available) {
+    if (!fence.addMenu) return;
+    const auto state = GetMenuState(fence.addMenu, todoCreateId, MF_BYCOMMAND);
+    if (available && state == static_cast<UINT>(-1)) {
+        AppendMenuW(fence.addMenu, MF_STRING, todoCreateId, L"新建待办围栏");
+    } else if (!available && state != static_cast<UINT>(-1)) {
+        DeleteMenu(fence.addMenu, todoCreateId, MF_BYCOMMAND);
+    }
+}
+
+void RefreshOpenTodoFences(Application& app) {
+    const bool available = plugins::TodoPluginAvailable(app.layoutFile);
+    for (const auto& fence : app.fences) UpdateTodoCreationMenu(*fence, available);
+    const bool hasTodo = std::any_of(app.fences.begin(), app.fences.end(),
+        [](const auto& item) { return TodoFence(*item); });
+    if (available && !hasTodo && app.fences.size() < layout::maxFences)
+        CreateFenceFromTray(app, CursorMonitor(), true);
+    ReleaseTodoPlugins(app);
+}
 
 void RaiseHoveredFence(Fence& fence) {
     std::array<HWND, layout::maxFences> ordered{};
@@ -670,7 +840,7 @@ void AnimateRollup(Fence& fence, bool expand) {
     if (!expand) {
         ShowWindow(fence.list, SW_HIDE);
         if (fence.tabs) ShowWindow(fence.tabs, SW_HIDE);
-        SetTodoControlsVisible(fence, false);
+        if (fence.todoPluginView) ShowWindow(fence.todoPluginView, SW_HIDE);
     }
     fence.sidePane = {};
     fence.detailsHeader = {};
@@ -693,9 +863,10 @@ void AnimateRollup(Fence& fence, bool expand) {
     fence.quietResize = false;
     ResizeFenceChildren(fence, false);
     if (expand) {
-        if (!fence.appearance.hideItems) ShowWindow(fence.list, SW_SHOWNA);
+        if (!fence.appearance.hideItems && !TodoFence(fence)) ShowWindow(fence.list, SW_SHOWNA);
+        if (!fence.appearance.hideItems) EnsureTodoView(fence);
+        if (fence.todoPluginView && !fence.appearance.hideItems) ShowWindow(fence.todoPluginView, SW_SHOWNA);
         if (fence.tabs) ShowWindow(fence.tabs, SW_SHOWNA);
-        SetTodoControlsVisible(fence, true);
     }
     // The first frame is almost entirely the title that is already on screen.
     // Painting the whole window here flashes its first icon row before the body grows.
@@ -744,7 +915,10 @@ void AdvanceRollup(Fence& fence) {
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW);
         fence.quietResize = false;
         ResizeFenceChildren(fence, false);
-        ShowWindow(fence.list, Collapsed(fence) || fence.appearance.hideItems ? SW_HIDE : SW_SHOWNA);
+        if (!Collapsed(fence) && !fence.appearance.hideItems) EnsureTodoView(fence);
+        ShowWindow(fence.list, Collapsed(fence) || fence.appearance.hideItems || TodoFence(fence) ? SW_HIDE : SW_SHOWNA);
+        if (fence.todoPluginView) ShowWindow(fence.todoPluginView,
+            Collapsed(fence) || fence.appearance.hideItems ? SW_HIDE : SW_SHOWNA);
         if (fence.tabs) ShowWindow(fence.tabs, Collapsed(fence) ? SW_HIDE : SW_SHOWNA);
         fence.rollupPaintTop = 0;
         // Each animation frame only fills the newly exposed strip, so an icon can
@@ -969,10 +1143,6 @@ void UpdateFenceFonts(Fence& fence) {
         const auto previous = std::exchange(fence.bodyFont, body);
         SendMessageW(fence.list, WM_SETFONT, reinterpret_cast<WPARAM>(body), TRUE);
         if (fence.tabs) SendMessageW(fence.tabs, WM_SETFONT, reinterpret_cast<WPARAM>(body), TRUE);
-        for (const auto control : fence.todoViews) if (control)
-            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(body), TRUE);
-        if (fence.todoDraft) SendMessageW(fence.todoDraft, WM_SETFONT, reinterpret_cast<WPARAM>(body), TRUE);
-        if (fence.todoClear) SendMessageW(fence.todoClear, WM_SETFONT, reinterpret_cast<WPARAM>(body), TRUE);
         if (previous) DeleteObject(previous);
     }
     const auto update = [&](HFONT& target,const layout::ItemStyle& style) {
@@ -1019,11 +1189,10 @@ void OverlayColor(HDC dc, const RECT& rect, COLORREF color, int percent) {
     DeleteDC(memory);
 }
 
-void PaintHeaderSurface(const Fence& fence, HDC dc, HWND surface, const RECT& rect) {
-    PaintSurface(fence, dc, surface, rect, fence.headerColor, true);
+void PaintHeaderSurface(const Fence& fence, HDC dc, HWND, const RECT& rect) {
     const int amount = fence.menuOpen ? 100 : fence.headerShade;
-    if (amount > 0 && fence.headerHoverColor != fence.headerColor)
-        OverlayColor(dc, rect, fence.headerHoverColor, amount * static_cast<int>(fence.appearance.headerHoverOpacity) / 100);
+    const int blend = amount * static_cast<int>(fence.appearance.headerHoverOpacity) / 100;
+    PaintFill(dc, rect, BlendColor(fence.headerColor, fence.headerHoverColor, blend));
 }
 
 void DrawHeaderGlyph(const Fence& fence, HDC dc, HWND button, const RECT& rect);
@@ -1035,9 +1204,12 @@ void DrawHeader(Fence& fence, HDC dc) {
     SelectObject(dc, fence.headingFont ? fence.headingFont : GetStockObject(DEFAULT_GUI_FONT));
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, fence.appearance.titleColor == layout::systemFenceColor ? fence.headerText : fence.appearance.titleColor);
-    std::array<wchar_t, 512> title{};
-    const int length = GetWindowTextW(fence.window, title.data(), static_cast<int>(title.size()));
-    std::wstring_view text(title.data(), length);
+    const int length = GetWindowTextLengthW(fence.window);
+    std::wstring title(static_cast<std::size_t>(std::max(length, 0)) + 1, L'\0');
+    const int copied = GetWindowTextW(fence.window, title.data(), static_cast<int>(title.size()));
+    if (copied > 0) title.resize(static_cast<std::size_t>(copied));
+    else title.clear();
+    std::wstring_view text(title);
     if (!fence.dragHint.empty()) text = fence.dragHint;
     constexpr std::wstring_view prefix = L"DeskFences · ";
     if (text.starts_with(prefix)) text.remove_prefix(prefix.size());
@@ -1057,7 +1229,7 @@ void DrawHeader(Fence& fence, HDC dc) {
         const UINT align = alignment == layout::TitleAlignment::Left ? DT_LEFT :
             alignment == layout::TitleAlignment::Center ? DT_CENTER : DT_RIGHT;
         DrawTextW(dc, text.data(), static_cast<int>(text.size()), &label,
-                  align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                  align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     }
     const auto drawButton = [&](HWND button, const RECT& rect) {
         const bool highlighted = button == fence.hotHeaderButton || button == fence.pressedHeaderButton;
@@ -1580,15 +1752,14 @@ std::optional<LRESULT> GridMessage(Fence& fence, UINT message, WPARAM wParam, LP
     return std::nullopt;
 }
 
+void RenameFenceItem(Fence& fence);
+void DeleteFenceItems(Fence& fence);
+
 LRESULT CALLBACK FadeChild(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
                            UINT_PTR identifier, DWORD_PTR context) {
     auto& fence = *reinterpret_cast<Fence*>(context);
     if (message == WM_MOUSEMOVE) FadeMouseMove(fence, window, false);
     if (message == WM_MOUSELEAVE) FadeMouseLeave(fence, window, false);
-    if (window == fence.todoDraft && message == WM_KEYDOWN && wParam == VK_RETURN) {
-        AddTodoItem(fence);
-        return 0;
-    }
     if (window == fence.more || window == fence.addButton) {
         if (message == WM_ERASEBKGND) return TRUE;
         if (message == WM_PAINT) {
@@ -1675,6 +1846,11 @@ LRESULT CALLBACK FadeChild(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         PaintSurface(fence, reinterpret_cast<HDC>(wParam), window, rect, fence.bodyColor);
         return TRUE;
     }
+    if (message == WM_KEYDOWN && window == fence.list && (wParam == VK_F2 || wParam == VK_DELETE)) {
+        if (wParam == VK_F2) RenameFenceItem(fence);
+        else DeleteFenceItems(fence);
+        return 0;
+    }
     if (message == WM_NCDESTROY) {
         if (fence.fade.tracked == window) fence.fade.tracked = nullptr;
         RemoveWindowSubclass(window, FadeChild, identifier);
@@ -1683,6 +1859,8 @@ LRESULT CALLBACK FadeChild(HWND window, UINT message, WPARAM wParam, LPARAM lPar
 }
 
 void DragFenceItems(Fence& fence);
+void RenameFenceItem(Fence& fence);
+void DeleteFenceItems(Fence& fence);
 
 void TrackFadeChild(Fence& fence, HWND window) {
     if (!window) return;
@@ -1757,7 +1935,7 @@ bool ApplyFenceAppearance(Fence& fence, const layout::Appearance& style) {
     StopFade(fence);
     CancelFadeTracking(fence);
     fence.appearance = style;
-    fence.useWallpaper = !highContrast && (style.material == layout::Material::Acrylic || style.headerOpacity < 100);
+    fence.useWallpaper = !highContrast && style.material == layout::Material::Acrylic;
     UpdateBackdrop(fence, true);
     if (!style.expandOnHover) fence.hoverExpanded = false;
     if (!fence.hovered && !fence.menuOpen && fence.headerShade) {
@@ -1765,17 +1943,31 @@ bool ApplyFenceAppearance(Fence& fence, const layout::Appearance& style) {
         fence.headerShade = 0;
     }
     UpdateFenceFonts(fence);
+    if (fence.todoPluginView && fence.todoPlugin && fence.todoPlugin->theme) {
+        DeskFencesTodoHost host{};
+        host.api = deskFencesTodoApi;
+        host.fence = fence.window;
+        host.parent = fence.window;
+        host.body = fence.bodyColor;
+        host.ink = fence.backgroundText;
+        host.accent = fence.headerText;
+        host.font = fence.bodyFont;
+        host.dpi = GetDpiForWindow(fence.window);
+        host.dialog = [](void*, HINSTANCE instance, const DLGTEMPLATE* resource,
+                         HWND owner, DLGPROC procedure, LPARAM data) {
+            return ui::ShowDialogTemplate(instance, resource, owner, procedure, data);
+        };
+        fence.todoPlugin->theme(fence.todoPluginView, &host);
+    }
     fence.fade.current = fence.fade.target = style.opacity;
     TrackFadeChild(fence, fence.list);
     TrackFadeChild(fence, fence.tabs);
     TrackFadeChild(fence, fence.more);
     TrackFadeChild(fence, fence.addButton);
-    for (const auto control : fence.todoViews) TrackFadeChild(fence, control);
-    TrackFadeChild(fence, fence.todoDraft);
-    TrackFadeChild(fence, fence.todoClear);
     UpdateRowHeight(fence);
     if (Collapsed(fence)) RefreshRollup(fence);
     else ResizeFenceChildren(fence);
+    if (!Collapsed(fence) && !fence.appearance.hideItems) EnsureTodoView(fence);
     UpdateTitle(fence);
     RedrawWindow(fence.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     UpdateFade(fence);
@@ -1931,181 +2123,25 @@ HWND CreateItemView(Fence& fence) {
         0, 0, 0, 0, fence.window, reinterpret_cast<HMENU>(listId), nullptr, nullptr);
 }
 
-std::wstring TodoLabel(const todo::Item& item) {
-    return item.file.empty() ? item.text : item.text + L"  ·  " + item.file;
-}
-
-void SetTodoControlsVisible(Fence& fence, bool visible) {
-    if (!TodoFence(fence)) return;
-    const int command = visible && !Collapsed(fence) && !fence.appearance.hideItems ? SW_SHOWNA : SW_HIDE;
-    for (const auto button : fence.todoViews) if (button) ShowWindow(button, command);
-    if (fence.todoDraft) ShowWindow(fence.todoDraft, command);
-    if (fence.todoClear) ShowWindow(fence.todoClear, command);
-}
-
-void RefreshTodoToolbar(Fence& fence) {
-    if (!TodoFence(fence)) return;
-    const int ids[]{todoAllId, todoTodayId, todoImportantId, todoDoneId};
-    const todo::View views[]{todo::View::All, todo::View::Today, todo::View::Important, todo::View::Done};
-    const wchar_t* labels[]{L"全部 ", L"今天 ", L"重要 ", L"已完成 "};
-    for (std::size_t index = 0; index < std::size(ids); ++index) {
-        const auto value = std::wstring(labels[index]) + std::to_wstring(todo::Count(fence.todoItems, views[index]));
-        if (fence.todoViews[index]) SetWindowTextW(fence.todoViews[index], value.c_str());
-        if (fence.todoViews[index]) SendMessageW(fence.todoViews[index], BM_SETSTATE,
-            fence.todoView == views[index] ? TRUE : FALSE, 0);
-    }
-    const bool done = !fence.todoOrg && std::any_of(fence.todoItems.begin(), fence.todoItems.end(),
-        [](const auto& item) { return item.mark == L'x'; });
-    if (fence.todoClear) EnableWindow(fence.todoClear, done);
-    if (fence.todoDraft) {
-        EnableWindow(fence.todoDraft, !fence.todoOrg);
-        SendMessageW(fence.todoDraft, EM_SETCUEBANNER, TRUE,
-            reinterpret_cast<LPARAM>(fence.todoOrg ? L"Org 待办为只读" : L"添加待办，按 Enter 保存"));
-    }
-}
-
-void RefreshTodoItems(Fence& fence, bool reload) {
-    if (!TodoFence(fence) || !fence.list) return;
-    if (reload) {
-        const auto data = plugins::ReadTodoData(fence.app.layoutFile);
-        fence.todoSettings = data.settings;
-        fence.todoItems = data.items;
-        fence.todoOrg = data.org;
-        fence.todoMissing = data.missing;
-        fence.todoLimited = data.limited;
-    }
-    fence.todoVisible.clear();
-    SendMessageW(fence.list, WM_SETREDRAW, FALSE, 0);
-    SendMessageW(fence.list, LB_RESETCONTENT, 0, 0);
-    for (std::size_t index = 0; index < fence.todoItems.size(); ++index) {
-        if (!todo::Visible(fence.todoItems[index], fence.todoView)) continue;
-        fence.todoVisible.push_back(index);
-        const auto label = TodoLabel(fence.todoItems[index]);
-        const auto row = SendMessageW(fence.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-        if (row >= 0) SendMessageW(fence.list, LB_SETITEMDATA, row, static_cast<LPARAM>(index));
-    }
-    SendMessageW(fence.list, WM_SETREDRAW, TRUE, 0);
-    RefreshTodoToolbar(fence);
-    SetTodoControlsVisible(fence, true);
-    InvalidateRect(fence.list, nullptr, FALSE);
-    InvalidateRect(fence.window, nullptr, FALSE);
-}
-
-void SaveTodoItems(Fence& fence) {
-    if (!TodoFence(fence) || fence.todoOrg) return;
-    plugins::Store store(fence.app.layoutFile);
-    const bool saved = store.SaveNotes(plugins::bundledNotesId, todo::SerializeLocal(fence.todoItems));
-    fence.status = saved ? L"" : L" · 待办保存失败";
-    UpdateTitle(fence);
-}
-
-void AddTodoItem(Fence& fence) {
-    if (!TodoFence(fence) || fence.todoOrg || !fence.todoDraft) return;
-    const int length = GetWindowTextLengthW(fence.todoDraft);
-    std::wstring draft(static_cast<std::size_t>(std::max(0, length)) + 1, L'\0');
-    draft.resize(GetWindowTextW(fence.todoDraft, draft.data(), length + 1));
-    const auto body = text::Trim(std::wstring_view(draft));
-    if (body.empty()) return;
-    todo::Item item;
-    item.mark = fence.todoView == todo::View::Important ? L'!' : L' ';
-    item.today = fence.todoView == todo::View::Today;
-    item.text = std::wstring(body);
-    fence.todoItems.insert(fence.todoItems.begin(), std::move(item));
-    SetWindowTextW(fence.todoDraft, L"");
-    RefreshTodoItems(fence, false);
-    SaveTodoItems(fence);
-}
-
-void ToggleTodoItem(Fence& fence) {
-    if (!TodoFence(fence)) return;
-    const auto row = SendMessageW(fence.list, LB_GETCURSEL, 0, 0);
-    if (row < 0) return;
-    const auto index = SendMessageW(fence.list, LB_GETITEMDATA, row, 0);
-    if (index < 0 || static_cast<std::size_t>(index) >= fence.todoItems.size()) return;
-    if (fence.todoOrg) {
-        if (!fence.todoItems[index].path.empty() && reinterpret_cast<INT_PTR>(ShellExecuteW(
-                fence.window, L"open", fence.todoItems[index].path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
-            fence.status = L" · 无法打开 Org 文件";
-            UpdateTitle(fence);
-        }
+void LoadTodoPlugin(Fence& fence) {
+    if (!TodoFence(fence) || fence.todoPlugin || !plugins::TodoPluginAvailable(fence.app.layoutFile)) return;
+    wchar_t executable[MAX_PATH]{};
+    if (!GetModuleFileNameW(nullptr, executable, MAX_PATH)) return;
+    auto path = std::filesystem::path(executable).parent_path() / L"DeskFences.Todo.dll";
+    const auto module = LoadLibraryW(path.c_str());
+    if (!module) return;
+    using Load = const DeskFencesTodoPlugin* (*)();
+    const auto raw = GetProcAddress(module, "DeskFencesTodoLoad");
+    Load load = nullptr;
+    if (raw) std::memcpy(&load, &raw, sizeof(load));
+    const auto plugin = load ? load() : nullptr;
+    if (!plugin || plugin->api != deskFencesTodoApi || !plugin->create) {
+        FreeLibrary(module);
         return;
     }
-    fence.todoItems[index].mark = fence.todoItems[index].mark == L'x' ? L' ' : L'x';
-    RefreshTodoItems(fence, false);
-    SaveTodoItems(fence);
+    fence.todoPluginModule = module;
+    fence.todoPlugin = plugin;
 }
-
-void ClearTodoDone(Fence& fence) {
-    if (!TodoFence(fence) || fence.todoOrg) return;
-    std::erase_if(fence.todoItems, [](const auto& item) { return item.mark == L'x'; });
-    RefreshTodoItems(fence, false);
-    SaveTodoItems(fence);
-}
-
-void DrawTodoItem(Fence& fence, const DRAWITEMSTRUCT& source) {
-    RECT item = source.rcItem;
-    const bool selected = (source.itemState & ODS_SELECTED) != 0;
-    const auto body = fence.backgroundBrush ? fence.bodyColor : GetSysColor(COLOR_WINDOW);
-    const auto text = selected ? GetSysColor(COLOR_HIGHLIGHTTEXT) : fence.backgroundText;
-    PaintFill(source.hDC, item, selected ? GetSysColor(COLOR_HIGHLIGHT) : body);
-    const auto row = source.itemID < fence.todoVisible.size() ? fence.todoVisible[source.itemID] : fence.todoItems.size();
-    if (row >= fence.todoItems.size()) return;
-    const auto& value = fence.todoItems[row];
-    const int inset = ScaleForFence(fence, 8);
-    const int boxSize = ScaleForFence(fence, 15);
-    RECT box{item.left + inset, item.top + (item.bottom - item.top - boxSize) / 2,
-             item.left + inset + boxSize, item.top + (item.bottom - item.top + boxSize) / 2};
-    SelectObject(source.hDC, GetStockObject(DC_PEN));
-    SetDCPenColor(source.hDC, value.mark == L'x' ? BlendColor(text, body, 45) :
-        value.mark == L'!' ? RGB(232, 176, 64) : fence.headerText);
-    SelectObject(source.hDC, GetStockObject(HOLLOW_BRUSH));
-    RoundRect(source.hDC, box.left, box.top, box.right, box.bottom, ScaleForFence(fence, 4), ScaleForFence(fence, 4));
-    const int saved = SaveDC(source.hDC);
-    SetBkMode(source.hDC, TRANSPARENT);
-    SetTextColor(source.hDC, value.mark == L'x' ? BlendColor(text, body, 45) : text);
-    if (fence.bodyFont) SelectObject(source.hDC, fence.bodyFont);
-    if (value.mark == L'x') DrawTextW(source.hDC, L"\x2713", -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    RECT label{box.right + inset, item.top, item.right - inset, item.bottom};
-    if (value.mark == L'!') {
-        RECT star{label.left, item.top, label.left + ScaleForFence(fence, 18), item.bottom};
-        SetTextColor(source.hDC, RGB(232, 176, 64));
-        DrawTextW(source.hDC, L"\x2605", -1, &star, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        label.left = star.right + ScaleForFence(fence, 4);
-        SetTextColor(source.hDC, selected ? GetSysColor(COLOR_HIGHLIGHTTEXT) : fence.backgroundText);
-    }
-    const auto caption = TodoLabel(value);
-    DrawTextW(source.hDC, caption.c_str(), -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-    RestoreDC(source.hDC, saved);
-    if (source.itemState & ODS_FOCUS) DrawFocusRect(source.hDC, &item);
-}
-
-void DrawTodoButton(Fence& fence, const DRAWITEMSTRUCT& source) {
-    RECT rect = source.rcItem;
-    const bool selected = (source.itemState & ODS_SELECTED) != 0 ||
-        SendMessageW(source.hwndItem, BM_GETSTATE, 0, 0) != 0;
-    const bool enabled = (source.itemState & ODS_DISABLED) == 0 && IsWindowEnabled(source.hwndItem);
-    const auto base = fence.bodyColor;
-    const auto text = enabled ? fence.backgroundText : BlendColor(fence.backgroundText, base, 55);
-    const auto fill = selected ? BlendColor(base, fence.headerText, 18) : BlendColor(base, fence.backgroundText, 6);
-    const auto edge = selected ? fence.headerText : BlendColor(base, fence.backgroundText, 28);
-    const int saved = SaveDC(source.hDC);
-    SelectObject(source.hDC, GetStockObject(DC_BRUSH));
-    SelectObject(source.hDC, GetStockObject(DC_PEN));
-    SetDCBrushColor(source.hDC, fill);
-    SetDCPenColor(source.hDC, edge);
-    const int radius = ScaleForFence(fence, 8);
-    RoundRect(source.hDC, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
-    SetBkMode(source.hDC, TRANSPARENT);
-    SetTextColor(source.hDC, text);
-    if (fence.bodyFont) SelectObject(source.hDC, fence.bodyFont);
-    std::array<wchar_t, 64> label{};
-    GetWindowTextW(source.hwndItem, label.data(), static_cast<int>(label.size()));
-    InflateRect(&rect, -ScaleForFence(fence, 4), 0);
-    DrawTextW(source.hDC, label.data(), -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    if (source.itemState & ODS_FOCUS) DrawFocusRect(source.hDC, &rect);
-    RestoreDC(source.hDC, saved);
-}
-
 
 const Fence::ItemInfo& ReadItemInfo(Fence& fence, const std::wstring& path) {
     if (const auto previous = fence.itemInfo.find(path); previous != fence.itemInfo.end()) return previous->second;
@@ -2497,6 +2533,10 @@ std::optional<layout::State> CaptureLayout(Application& app, const Fence* exclud
             if (fence->desktopItems.contains(path)) saved.desktopItems.push_back(path);
             saved.paths.push_back(std::move(path));
         }
+        for (const auto& path : fence->shelvedItems) {
+            if (fence->desktopItems.contains(path)) saved.desktopItems.push_back(path);
+            saved.paths.push_back(path);
+        }
         state.push_back(std::move(saved));
     }
     layout::NormalizeTabs(state);
@@ -2505,8 +2545,11 @@ std::optional<layout::State> CaptureLayout(Application& app, const Fence* exclud
 
 bool SaveLayout(Application& app, const Fence* excluded) {
     const auto state = CaptureLayout(app, excluded);
-    return state && layout::Save(app.layoutFile, *state,
+    const bool saved = state && layout::Save(app.layoutFile, *state,
         {app.fencesHidden, app.desktopMode, app.pinned});
+    if (saved && app.snapshotOnChange && !app.savingSnapshot && app.tray)
+        SetTimer(app.tray, snapshotChangeTimer, 8000, nullptr);
+    return saved;
 }
 
 std::uint32_t ScrollRow(const Fence& fence) {
@@ -2567,7 +2610,7 @@ bool ChangeItemView(Fence& fence, const layout::Appearance& style) {
         fence.panePreview.clear();
     }
     UpdateSidePane(fence);
-    ShowWindow(fence.list, Collapsed(fence) || style.hideItems ? SW_HIDE : SW_SHOWNA);
+    ShowWindow(fence.list, Collapsed(fence) || style.hideItems || TodoFence(fence) ? SW_HIDE : SW_SHOWNA);
     RedrawWindow(fence.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     return true;
 }
@@ -2628,6 +2671,43 @@ void UpdateShape(Fence& fence, const RECT& area, bool redraw) {
     if (region && !SetWindowRgn(fence.window, region, redraw)) DeleteObject(region);
 }
 
+void EnsureTodoView(Fence& fence) {
+    if (!TodoFence(fence) || fence.todoPluginView || Collapsed(fence) || fence.appearance.hideItems) return;
+    LoadTodoPlugin(fence);
+    if (!fence.todoPlugin) return;
+    DeskFencesTodoHost host{};
+    host.api = deskFencesTodoApi;
+    host.fence = fence.window;
+    host.parent = fence.window;
+    host.context = &fence;
+    host.body = fence.bodyColor;
+    host.ink = fence.backgroundText;
+    host.accent = fence.headerText;
+    host.font = fence.bodyFont;
+    host.dpi = GetDpiForWindow(fence.window);
+    host.layoutFile = fence.app.layoutFile.c_str();
+    host.status = [](void* context, const wchar_t* text) {
+        auto& owner = *static_cast<Fence*>(context);
+        owner.status = text && *text ? L" \u00b7 " + std::wstring(text) : L"";
+        UpdateTitle(owner);
+    };
+    host.changed = [](void*) {};
+    host.defer = [](void* context, UINT message) {
+        auto& owner = *static_cast<Fence*>(context);
+        if (owner.app.tray) PostMessageW(owner.app.tray, message, 0, reinterpret_cast<LPARAM>(owner.window));
+    };
+    host.dialog = [](void*, HINSTANCE instance, const DLGTEMPLATE* resource,
+                     HWND owner, DLGPROC procedure, LPARAM data) {
+        return ui::ShowDialogTemplate(instance, resource, owner, procedure, data);
+    };
+    fence.todoPluginView = fence.todoPlugin->create(&host, 0, 0, 0, 0);
+    if (fence.todoPluginView) {
+        ShowWindow(fence.list, SW_HIDE);
+        ResizeFenceChildren(fence, false);
+        return;
+    }
+}
+
 void ResizeFenceChildren(Fence& fence, bool redraw) {
     RECT area{};
     GetClientRect(fence.window, &area);
@@ -2643,26 +2723,6 @@ void ResizeFenceChildren(Fence& fence, bool redraw) {
         const int height = TabCtrl_GetItemRect(fence.tabs, 0, &tab) ? tab.bottom + 2 : ScaleForFence(fence, 25);
         MoveWindow(fence.tabs, inset, strip, std::max(0L, area.right - 2 * inset), height, redraw);
         strip += height;
-    }
-    if (TodoFence(fence) && !Collapsed(fence) && !fence.appearance.hideItems) {
-        const int gap = ScaleForFence(fence, 4);
-        const int buttonHeight = ScaleForFence(fence, 28);
-        const LONG buttonWidth = std::max(1L, (area.right - 2 * inset - 3 * gap) / 4);
-        for (std::size_t index = 0; index < fence.todoViews.size(); ++index) {
-            if (!fence.todoViews[index]) continue;
-            const LONG left = inset + static_cast<LONG>(index) * (buttonWidth + gap);
-            MoveWindow(fence.todoViews[index], left, strip,
-                       index == fence.todoViews.size() - 1 ? area.right - inset - left : buttonWidth,
-                       buttonHeight, redraw);
-        }
-        strip += buttonHeight + gap;
-        const LONG clearWidth = ScaleForFence(fence, 86);
-        if (fence.todoDraft) MoveWindow(fence.todoDraft, inset, strip,
-                                         std::max(0L, area.right - 2 * inset - clearWidth - gap),
-                                         buttonHeight, redraw);
-        if (fence.todoClear) MoveWindow(fence.todoClear, area.right - inset - clearWidth, strip,
-                                         clearWidth, buttonHeight, redraw);
-        strip += buttonHeight + gap;
     }
     LONG width = std::max(0L, area.right - 2 * inset);
     fence.sidePane = {};
@@ -2680,7 +2740,11 @@ void ResizeFenceChildren(Fence& fence, bool redraw) {
     }
     MoveWindow(fence.list, inset, strip, width,
                std::max(0, contentBottom - strip), redraw);
-    SetTodoControlsVisible(fence, true);
+    if (fence.todoPluginView) {
+        ShowWindow(fence.list, SW_HIDE);
+        if (fence.todoPlugin && fence.todoPlugin->resize)
+            fence.todoPlugin->resize(fence.todoPluginView, inset, strip, width, std::max(0, contentBottom - strip));
+    }
 }
 
 void RefreshRollup(Fence& fence) {
@@ -2689,7 +2753,10 @@ void RefreshRollup(Fence& fence) {
     PositionFence(fence, fence.preferredBounds, false);
     fence.quietResize = false;
     ResizeFenceChildren(fence, false);
-    ShowWindow(fence.list, Collapsed(fence) || fence.appearance.hideItems ? SW_HIDE : SW_SHOWNA);
+    if (!Collapsed(fence) && !fence.appearance.hideItems) EnsureTodoView(fence);
+    ShowWindow(fence.list, Collapsed(fence) || fence.appearance.hideItems || TodoFence(fence) ? SW_HIDE : SW_SHOWNA);
+    if (fence.todoPluginView) ShowWindow(fence.todoPluginView,
+        Collapsed(fence) || fence.appearance.hideItems ? SW_HIDE : SW_SHOWNA);
     if (fence.tabs) ShowWindow(fence.tabs, Collapsed(fence) ? SW_HIDE : SW_SHOWNA);
     if (Collapsed(fence)) WarmItemIcons(fence);
     RedrawWindow(fence.window, nullptr, nullptr,
@@ -3018,6 +3085,10 @@ Fence* CreateFence(Application& app, const layout::FenceState* saved, int showCo
                 if (!fence->managedFolder.empty() && std::filesystem::path(path).parent_path() == fence->managedFolder &&
                     GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES &&
                     (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) continue;
+                if (desktop::HiddenShellFolder(app.layoutFile, path)) {
+                    fence->shelvedItems.push_back(path);
+                    continue;
+                }
                 const auto row = SendMessageW(fence->list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(path.c_str()));
                 if (row < 0) {
                     DestroyWindow(fence->window);
@@ -3061,7 +3132,7 @@ Fence* CreateFence(Application& app, const layout::FenceState* saved, int showCo
     if (fence->rolledUp) WarmItemIcons(*fence);
     Fence& created = *fence;
     app.fences.push_back(std::move(fence));
-    if (TodoFence(created)) RefreshTodoItems(created, true);
+    if (TodoFence(created)) EnsureTodoView(created);
     WatchManagedFiles(created);
     ++app.nextNumber;
     SetPeekLevel(created.window, app.peeking);
@@ -3194,7 +3265,7 @@ void SelectTab(Fence& current, std::size_t index) {
     selected.activeTab = true;
     selected.firstGridRow = current.firstGridRow;
     selected.rolledUp = current.rolledUp;
-    ShowWindow(selected.list, Collapsed(selected) || selected.appearance.hideItems ? SW_HIDE : SW_SHOWNA);
+    ShowWindow(selected.list, Collapsed(selected) || selected.appearance.hideItems || TodoFence(selected) ? SW_HIDE : SW_SHOWNA);
     if (Collapsed(selected)) WarmItemIcons(selected);
     RefreshTabVisibility(current.app);
     SaveChanges(selected);
@@ -3440,6 +3511,36 @@ bool AddReference(Fence& fence, const std::wstring& path) {
     return true;
 }
 
+void RefreshShellFolders(Application& app) {
+    for (const auto& fence : app.fences) {
+        if (!fence->list || !fence->portalRoot.empty() || TodoFence(*fence)) continue;
+        bool changed = false;
+        for (LRESULT index = SendMessageW(fence->list, LB_GETCOUNT, 0, 0) - 1; index >= 0; --index) {
+            auto path = ReadItem(fence->list, index);
+            if (!path || !desktop::HiddenShellFolder(app.layoutFile, *path)) continue;
+            if (std::find(fence->shelvedItems.begin(), fence->shelvedItems.end(), *path) == fence->shelvedItems.end())
+                fence->shelvedItems.push_back(*path);
+            SendMessageW(fence->list, LB_DELETESTRING, index, 0);
+            changed = true;
+        }
+        std::vector<std::wstring> still;
+        for (const auto& path : fence->shelvedItems) {
+            if (desktop::HiddenShellFolder(app.layoutFile, path)) {
+                still.push_back(path);
+                continue;
+            }
+            changed |= AddReference(*fence, path);
+        }
+        fence->shelvedItems = std::move(still);
+        if (!changed) continue;
+        if (fence->appearance.sortBy != layout::SortBy::None) SortFence(*fence);
+        if (GridView(fence->appearance)) {
+            fence->firstGridRow = std::min(fence->firstGridRow, MeasureGrid(*fence).LastStart());
+        }
+        InvalidateRect(fence->list, nullptr, TRUE);
+    }
+}
+
 void WatchManagedFiles(Fence& fence) {
     if (fence.managedFolder.empty() || fence.managedWatch) return;
     const auto notification = FindFirstChangeNotificationW(fence.managedFolder.c_str(),FALSE,
@@ -3499,6 +3600,7 @@ bool ImportFiles(Fence& fence, const files::Paths& sources, bool reference) {
         bool added = false;
         for (const auto& path : sources) added |= AddReference(fence,path.native());
         if (added) {
+            RefreshShellFolders(fence.app);
             if (fence.appearance.sortBy != layout::SortBy::None) SortFence(fence);
             SaveChanges(fence);
         }
@@ -3556,6 +3658,7 @@ bool ImportFiles(Fence& fence, const files::Paths& sources, files::DropMode mode
         if (const auto actual = ReadItem(fence.list,row)) fence.desktopItems.insert(*actual);
         else complete = false;
     }
+    RefreshShellFolders(fence.app);
     if (fence.appearance.sortBy != layout::SortBy::None) SortFence(fence);
     const bool saved = SaveChanges(fence);
     if (saved) SyncDesktopIcons(fence.app);
@@ -3627,6 +3730,125 @@ void DragFenceItems(Fence& fence) {
         SyncDesktopIcons(app);
         InvalidateRect(current.list,nullptr,FALSE);
         UpdateSidePane(current);
+    }
+}
+
+struct ItemRename {
+    Fence* fence = nullptr;
+    std::wstring path;
+};
+
+INT_PTR CALLBACK RenameItemProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        auto* state = reinterpret_cast<ItemRename*>(lParam);
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        SetWindowTextW(dialog, L"重命名");
+        const auto name = std::filesystem::path(state->path).filename().wstring();
+        SetDlgItemTextW(dialog, 841, name.c_str());
+        const auto dot = name.find_last_of(L'.');
+        SendDlgItemMessageW(dialog, 841, EM_SETSEL, 0,
+            dot == name.npos || dot == 0 ? -1 : static_cast<LPARAM>(dot));
+        SetFocus(GetDlgItem(dialog, 841));
+        return FALSE;
+    }
+    auto* state = reinterpret_cast<ItemRename*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (!state || !state->fence || message != WM_COMMAND) return FALSE;
+    if (LOWORD(wParam) == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
+    if (LOWORD(wParam) != IDOK) return FALSE;
+    wchar_t name[260]{};
+    GetDlgItemTextW(dialog, 841, name, static_cast<int>(std::size(name)));
+    const std::wstring nextName = name;
+    if (nextName.empty() || nextName == L"." || nextName == L".." ||
+        nextName.find_first_of(L"<>:\"/\\|?*") != nextName.npos ||
+        nextName.back() == L'.' || nextName.back() == L' ') {
+        SetDlgItemTextW(dialog, 842, L"名称无效。");
+        return TRUE;
+    }
+    const auto source = std::filesystem::path(state->path);
+    const auto target = source.parent_path() / nextName;
+    if (target == source) { EndDialog(dialog, IDOK); return TRUE; }
+    if (!MoveFileW(source.c_str(), target.c_str())) {
+        SetDlgItemTextW(dialog, 842, L"无法重命名，文件可能正在使用。");
+        return TRUE;
+    }
+    auto& fence = *state->fence;
+    if (fence.portalRoot.empty()) {
+        const auto index = SendMessageW(fence.list, LB_FINDSTRINGEXACT, -1,
+            reinterpret_cast<LPARAM>(state->path.c_str()));
+        if (index != LB_ERR) {
+            SendMessageW(fence.list, LB_DELETESTRING, index, 0);
+            const auto row = SendMessageW(fence.list, LB_INSERTSTRING, index,
+                reinterpret_cast<LPARAM>(target.c_str()));
+            if (row >= 0) {
+                SendMessageW(fence.list, LB_SETITEMDATA, row, fence.nextReference++);
+                SendMessageW(fence.list, LB_SETCURSEL, row, 0);
+            }
+        }
+        if (fence.desktopItems.erase(state->path)) fence.desktopItems.insert(target.native());
+        fence.itemInfo.erase(state->path);
+        if (fence.appearance.sortBy != layout::SortBy::None) SortFence(fence);
+        SaveChanges(fence);
+        SyncDesktopIcons(fence.app);
+    } else {
+        LoadPortal(fence, fence.listing.folder, Navigation::Refresh);
+    }
+    EndDialog(dialog, IDOK);
+    return TRUE;
+}
+
+void RenameFenceItem(Fence& fence) {
+    const auto index = SendMessageW(fence.list, LB_GETCARETINDEX, 0, 0);
+    std::optional<std::wstring> path;
+    if (index >= 0) {
+        if (fence.portalRoot.empty()) path = ReadItem(fence.list, index);
+        else if (const auto* entry = PortalEntry(fence, index)) path = (fence.listing.folder / entry->name).native();
+    }
+    if (!path || GetFileAttributesW(path->c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    ItemRename state{&fence, *path};
+    fence.app.appearanceOpen = true;
+    ui::ShowDialog(fence.app.instance, MAKEINTRESOURCEW(840), fence.window, RenameItemProc,
+        reinterpret_cast<LPARAM>(&state));
+    fence.app.appearanceOpen = false;
+}
+
+void DeleteFenceItems(Fence& fence) {
+    std::wstring packed;
+    std::vector<std::wstring> paths;
+    for (const auto index : selection::Indices(fence.list)) {
+        std::optional<std::wstring> path;
+        if (fence.portalRoot.empty()) path = ReadItem(fence.list, index);
+        else if (const auto* entry = PortalEntry(fence, index)) path = (fence.listing.folder / entry->name).native();
+        if (!path) continue;
+        paths.push_back(*path);
+        packed.append(*path);
+        packed.push_back(L'\0');
+    }
+    if (paths.empty()) return;
+    packed.push_back(L'\0');
+    SHFILEOPSTRUCTW operation{};
+    operation.hwnd = fence.window;
+    operation.wFunc = FO_DELETE;
+    operation.pFrom = packed.c_str();
+    operation.fFlags = FOF_ALLOWUNDO;
+    if (SHFileOperationW(&operation) != 0 || operation.fAnyOperationsAborted) return;
+    if (!fence.portalRoot.empty()) {
+        LoadPortal(fence, fence.listing.folder, Navigation::Refresh);
+        return;
+    }
+    bool changed = false;
+    for (const auto& path : paths) {
+        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        const auto index = SendMessageW(fence.list, LB_FINDSTRINGEXACT, -1, reinterpret_cast<LPARAM>(path.c_str()));
+        if (index == LB_ERR) continue;
+        SendMessageW(fence.list, LB_DELETESTRING, index, 0);
+        fence.desktopItems.erase(path);
+        fence.itemInfo.erase(path);
+        changed = true;
+    }
+    if (changed) {
+        SaveChanges(fence);
+        SyncDesktopIcons(fence.app);
+        InvalidateRect(fence.list, nullptr, FALSE);
     }
 }
 
@@ -3764,6 +3986,32 @@ bool RestoreLayout(Application& app, const layout::State& target) {
     return true;
 }
 
+void SaveDailySnapshot(Application& app) {
+    if (!app.snapshotDaily || app.savingSnapshot) return;
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    wchar_t name[40]{};
+    swprintf_s(name, L"每日 %04u-%02u-%02u", now.wYear, now.wMonth, now.wDay);
+    if (const auto state = CaptureLayout(app)) {
+        app.savingSnapshot = true;
+        snapshots::SaveAutomatic(app.layoutFile, *state, name);
+        app.savingSnapshot = false;
+    }
+}
+
+void ReloadSnapshotAutomation(Application& app) {
+    const auto automation = snapshots::LoadAutomation(app.layoutFile);
+    app.snapshotDaily = automation.daily;
+    app.snapshotOnChange = automation.onChange;
+    if (!app.tray) return;
+    if (automation.daily) {
+        SetTimer(app.tray, snapshotDailyTimer, 60 * 60 * 1000, nullptr);
+        SaveDailySnapshot(app);
+    } else {
+        KillTimer(app.tray, snapshotDailyTimer);
+    }
+}
+
 void OpenSnapshots(Application& app, HWND owner) {
     if (app.snapshotsOpen || app.appearanceOpen || app.desktopPickerOpen || app.pluginsOpen || app.peekSettingsOpen) {
         return;
@@ -3779,6 +4027,7 @@ void OpenSnapshots(Application& app, HWND owner) {
                     L"布局快照", MB_ICONWARNING);
     }
     app.snapshotsOpen = false;
+    ReloadSnapshotAutomation(app);
 }
 
 void OpenPlugins(Application& app, HWND owner) {
@@ -3801,8 +4050,20 @@ void OpenPlugins(Application& app, HWND owner) {
                 }
             }
         }
+    }, [&app] { ReleaseTodoPlugins(app); }, [&app] {
+        if (app.tray) PostMessageW(app.tray, todoReloadId, 0, 0);
     });
     app.pluginsOpen = false;
+}
+
+void ReleaseTodoPlugins(Application& app) {
+    for (const auto& fence : app.fences) {
+        if (fence->todoPluginView && fence->todoPlugin && fence->todoPlugin->destroy)
+            fence->todoPlugin->destroy(std::exchange(fence->todoPluginView, nullptr));
+        if (fence->todoPluginModule) FreeLibrary(std::exchange(fence->todoPluginModule, nullptr));
+        fence->todoPlugin = nullptr;
+        if (TodoFence(*fence) && !Collapsed(*fence) && !fence->appearance.hideItems) EnsureTodoView(*fence);
+    }
 }
 
 void OpenPeekSettings(Application& app, HWND owner) {
@@ -3856,8 +4117,6 @@ void MoveFenceToDisplay(Fence& fence, HMONITOR monitor) {
     RefreshTabVisibility(fence.app);
     PositionFence(fence, fence.preferredBounds);
 }
-
-void CreateFenceFromTray(Application& app, HMONITOR monitor, bool todo = false);
 
 void OpenDesktopPages(Fence& fence, HWND owner) {
     auto& app = fence.app;
@@ -3975,14 +4234,6 @@ void OpenSettings(Fence& fence) {
             });
         }
         if (page == 9) themes::Edit(app.instance,host,app.layoutFile);
-        if (page == 10) {
-            plugins::OpenTodoSettings(app.instance,host,app.layoutFile);
-            const auto settings = plugins::ReadTodoSettings(app.layoutFile);
-            const bool hasTodo = std::any_of(app.fences.begin(), app.fences.end(),
-                [](const auto& item) { return TodoFence(*item); });
-            if (settings.enabled && !hasTodo && app.fences.size() < layout::maxFences)
-                CreateFenceFromTray(app, CursorMonitor(), true);
-        }
     };
     settings::Open(app.instance,fence.window,std::move(context));
     app.settingsOpen = false;
@@ -4021,8 +4272,16 @@ void HandleRuleTimer(Application& app, WPARAM timer) {
         KillTimer(app.tray, ruleReadTimer);
         const auto catalog = std::move(app.ruleRead);
         const bool complete = SUCCEEDED(catalog->result) && !catalog->limited;
-        if (complete) {
+        if (complete && app.organizeAllPending) {
+            app.organizeAllPending = false;
+            unsigned count = 0;
+            for (const auto& item : catalog->items) count += OrganizeItem(app, item, false) ? 1 : 0;
+            MessageBoxW(app.tray, (L"已整理 " + std::to_wstring(count) + L" 个桌面项目。").c_str(),
+                L"自动整理", MB_OK | MB_ICONINFORMATION);
+        } else if (complete) {
             ApplyNewDesktopFiles(app, *catalog);
+        } else {
+            app.organizeAllPending = false;
         }
         SetRuleAvailability(app, complete);
         if (app.ruleDirty) {
@@ -4083,6 +4342,11 @@ void ConfigurePageMenu(HMENU menu, const Application& app, HMONITOR monitor, con
 }
 
 void CreateFenceFromTray(Application& app, HMONITOR monitor, bool todo) {
+    if (todo && !plugins::TodoPluginAvailable(app.layoutFile)) {
+        MessageBoxW(app.tray, L"请先在“设置 → 插件 → 待办设置”中启用待办插件，并确保 DeskFences.Todo.dll 已安装。",
+                    L"DeskFences", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
     if (app.fences.size() >= layout::maxFences) {
         MessageBoxW(app.tray, L"已达到原型的围栏数量上限。", L"DeskFences", MB_ICONINFORMATION);
         return;
@@ -4166,6 +4430,42 @@ void ShowTrayMenu(Application& app, POINT point) {
     AppendMenuW(menu, MF_STRING, peekSettingsId, L"Peek 快捷键…");
     AppendMenuW(menu, MF_STRING | (app.desktopMode ? MF_CHECKED : MF_UNCHECKED),
                 desktopModeId, L"桌面模式");
+    AppendMenuW(menu, MF_STRING, organizeTrayId, L"自动整理");
+    const bool arranged = app.autoArrangeKnown ? app.autoArrange : desktop::IconAutoArrange();
+    AppendMenuW(menu, MF_STRING | (arranged ? MF_CHECKED : MF_UNCHECKED), autoArrangeId, L"桌面图标自动排列");
+    if (const HMENU specials = CreatePopupMenu()) {
+        const auto icons = desktop::SpecialDesktopIcons();
+        for (std::size_t index = 0; index < icons.size(); ++index) {
+            const UINT flags = desktop::SpecialDesktopIconHidden(icons[index].guid) ? MF_UNCHECKED : MF_CHECKED;
+            AppendMenuW(specials, MF_STRING | flags, firstSpecialIconId + static_cast<UINT>(index),
+                (std::wstring(L"显示") + icons[index].name).c_str());
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(specials), L"桌面特殊图标");
+    }
+    if (const HMENU shells = CreatePopupMenu()) {
+        UINT added = 0;
+        const auto folders = desktop::ShellFolders();
+        for (std::size_t index = 0; index < folders.size() && added < 40; ++index) {
+            const bool present = std::any_of(app.fences.begin(), app.fences.end(), [&](const auto& fence) {
+                if (std::any_of(fence->shelvedItems.begin(), fence->shelvedItems.end(),
+                        [&](const std::wstring& path) { return desktop::SamePath(path, folders[index].path); }))
+                    return true;
+                const auto count = fence->list ? SendMessageW(fence->list, LB_GETCOUNT, 0, 0) : 0;
+                for (LRESULT row = 0; row < count; ++row) {
+                    const auto path = ReadItem(fence->list, row);
+                    if (path && desktop::SamePath(*path, folders[index].path)) return true;
+                }
+                return false;
+            });
+            if (!present) continue;
+            const UINT flags = desktop::ShellFolderShown(app.layoutFile, folders[index].path) ? MF_CHECKED : MF_UNCHECKED;
+            AppendMenuW(shells, MF_STRING | flags, firstShellFolderId + static_cast<UINT>(index),
+                (std::wstring(L"显示") + folders[index].name).c_str());
+            ++added;
+        }
+        if (added) AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(shells), L"系统文件夹");
+        else DestroyMenu(shells);
+    }
     const HMONITOR monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
     std::vector<HMONITOR> monitors;
     EnumDisplayMonitors(nullptr, nullptr, AddMonitor, reinterpret_cast<LPARAM>(&monitors));
@@ -4200,7 +4500,8 @@ void ShowTrayMenu(Application& app, POINT point) {
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(pageMenu), L"页面");
     }
     AppendMenuW(menu, MF_STRING, createId, L"在当前页新建围栏");
-    AppendMenuW(menu, MF_STRING, todoCreateId, L"在当前页新建待办围栏");
+    if (plugins::TodoPluginAvailable(app.layoutFile))
+        AppendMenuW(menu, MF_STRING, todoCreateId, L"在当前页新建待办围栏");
     AppendMenuW(menu, MF_STRING, snapshotsId, L"布局快照");
     AppendMenuW(menu, MF_STRING, pluginsId, L"插件管理");
     AppendMenuW(menu, MF_STRING, aboutId, L"关于 DeskFences…");
@@ -4270,7 +4571,32 @@ void ShowTrayMenu(Application& app, POINT point) {
             app.previousForeground = previousForeground;
         }
     } else if (command == desktopModeId) {
-        ToggleDesktopMode(app, app.fences.front()->window);
+        ToggleDesktopMode(app, app.fences.empty() ? nullptr : app.fences.front()->window);
+    } else if (command == organizeTrayId) {
+        app.organizeAllPending = true;
+        if (!app.ruleRead) {
+            app.ruleRead = desktop::StartCatalog();
+            if (app.ruleRead) SetTimer(app.tray, ruleReadTimer, 125, nullptr);
+            else app.organizeAllPending = false;
+        }
+    } else if (command == autoArrangeId) {
+        app.autoArrange = !(app.autoArrangeKnown ? app.autoArrange : desktop::IconAutoArrange());
+        app.autoArrangeKnown = true;
+        desktop::SetIconAutoArrange(app.autoArrange);
+        desktop::SaveIconAutoArrange(app.layoutFile, app.autoArrange);
+    } else if (command >= firstSpecialIconId &&
+               command < firstSpecialIconId + desktop::SpecialDesktopIcons().size()) {
+        const auto& icon = desktop::SpecialDesktopIcons()[command - firstSpecialIconId];
+        desktop::SetSpecialDesktopIconHidden(icon.guid, !desktop::SpecialDesktopIconHidden(icon.guid));
+    } else if (command >= firstShellFolderId && command < firstShellFolderId + 40) {
+        const auto folders = desktop::ShellFolders();
+        const auto index = static_cast<std::size_t>(command - firstShellFolderId);
+        if (index < folders.size()) {
+            const bool shown = desktop::ShellFolderShown(app.layoutFile, folders[index].path);
+            desktop::SetShellFolderShown(app.layoutFile, folders[index].path, !shown);
+            RefreshShellFolders(app);
+            SaveLayout(app);
+        }
     } else if (command == createId) {
         CreateFenceFromTray(app, monitor);
     } else if (command == todoCreateId) {
@@ -4347,6 +4673,31 @@ LRESULT CALLBACK TrayProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         for (const auto& fence : app->fences) UpdateFade(*fence);
         return 0;
     }
+    if (app && (message == todoEditId || message == todoFocusId || message == todoReloadId)) {
+        if (message == todoReloadId) {
+            RefreshOpenTodoFences(*app);
+            return 0;
+        }
+        if (message == todoFocusId) {
+            const auto editor = reinterpret_cast<HWND>(lParam);
+            if (IsWindow(editor)) {
+                SetFocus(editor);
+                SendMessageW(editor, EM_SETSEL, 0, -1);
+            }
+            return 0;
+        }
+        const auto target = reinterpret_cast<HWND>(lParam);
+        for (const auto& fence : app->fences) {
+            if (fence->window != target) continue;
+            if (fence->todoPluginView) {
+                if (message == todoReloadId && fence->todoPlugin && fence->todoPlugin->reload)
+                    fence->todoPlugin->reload(fence->todoPluginView);
+                else if (message == todoEditId && fence->todoPlugin)
+                    SendMessageW(fence->todoPluginView, todoEditId, 0, 0);
+            }
+        }
+        return 0;
+    }
     if (app && message == switchDesktopPage) {
         const auto monitor = reinterpret_cast<HMONITOR>(lParam);
         const auto count = PageCount(*app,monitor);
@@ -4383,6 +4734,38 @@ LRESULT CALLBACK TrayProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
     }
     if (app && message == WM_TIMER && wParam == desktopIconsTimer) {
         SyncDesktopIcons(*app, false);
+        return 0;
+    }
+    if (app && message == WM_TIMER && wParam == showDesktopTimer) {
+        if (GetTickCount64() > app->showDesktopUntil || !app->desktopMode) {
+            KillTimer(window, showDesktopTimer);
+            SyncDesktop(*app);
+            return 0;
+        }
+        const bool needs = std::any_of(app->fences.begin(), app->fences.end(), [](const auto& fence) {
+            return KeepFenceVisible(*fence) && FenceNeedsReveal(*fence);
+        });
+        if (needs) SyncDesktop(*app);
+        return 0;
+    }
+    if (app && message == WM_TIMER && wParam == snapshotDailyTimer) {
+        SaveDailySnapshot(*app);
+        return 0;
+    }
+    if (app && message == WM_TIMER && wParam == snapshotChangeTimer) {
+        KillTimer(window, snapshotChangeTimer);
+        if (app->snapshotOnChange && !app->savingSnapshot) {
+            SYSTEMTIME now{};
+            GetLocalTime(&now);
+            wchar_t name[48]{};
+            swprintf_s(name, L"变动 %04u-%02u-%02u %02u-%02u-%02u",
+                now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+            if (const auto state = CaptureLayout(*app)) {
+                app->savingSnapshot = true;
+                snapshots::SaveAutomatic(app->layoutFile, *state, name);
+                app->savingSnapshot = false;
+            }
+        }
         return 0;
     }
     if (app && message == WM_TIMER && wParam == topologyTimer) {
@@ -4530,33 +4913,21 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         fence->addButton = button(addId, L"添加文件或围栏");
         fence->more = button(moreId, L"更多操作");
         fence->list = CreateItemView(*fence);
-        if (TodoFence(*fence)) {
-            constexpr const wchar_t* labels[]{L"全部 0", L"今天 0", L"重要 0", L"已完成 0"};
-            for (std::size_t index = 0; index < fence->todoViews.size(); ++index)
-                fence->todoViews[index] = button(todoAllId + static_cast<int>(index), labels[index]);
-            fence->todoDraft = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr,
-                WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, window,
-                reinterpret_cast<HMENU>(static_cast<INT_PTR>(todoDraftId)), nullptr, nullptr);
-            fence->todoClear = button(todoClearId, L"清除已完成");
-        }
-        const bool todoControlsReady = !TodoFence(*fence) ||
-            (std::all_of(fence->todoViews.begin(), fence->todoViews.end(), [](HWND control) { return control != nullptr; }) &&
-             fence->todoDraft && fence->todoClear);
-        if (!fence->list || !fence->more || !fence->addButton || !todoControlsReady) {
+        if (!fence->list || !fence->more || !fence->addButton) {
             return -1;
         }
         SendMessageW(fence->list, WM_SETFONT,
                      reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
         UpdateFenceFonts(*fence);
         UpdateRowHeight(*fence);
-        if (!fence->appearance.hideItems) ShowWindow(fence->list, SW_SHOWNA);
+        if (!fence->appearance.hideItems && !TodoFence(*fence)) ShowWindow(fence->list, SW_SHOWNA);
         HMENU actions = fence->actions = CreatePopupMenu();
         if (!actions) return -1;
         fence->addMenu = CreatePopupMenu();
         AppendMenuW(fence->addMenu,MF_STRING,createId,L"新建围栏");
-        AppendMenuW(fence->addMenu,MF_STRING,todoCreateId,L"新建待办围栏");
+        if (plugins::TodoPluginAvailable(fence->app.layoutFile))
+            AppendMenuW(fence->addMenu,MF_STRING,todoCreateId,L"新建待办围栏");
         AppendMenuW(fence->addMenu,MF_STRING,portalId,L"新建文件夹门户");
-        AppendMenuW(fence->addMenu,MF_STRING,pluginsId,L"添加功能围栏…");
         if (fence->portalRoot.empty()) {
             AppendMenuW(fence->addMenu,MF_SEPARATOR,0,nullptr);
             AppendMenuW(fence->addMenu,MF_STRING,addFilesId,L"添加文件（移动）…");
@@ -4627,7 +4998,6 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         }
         if (TodoFence(*fence)) {
             AppendMenuW(actions, MF_STRING, closeFenceId, L"关闭围栏");
-            AppendMenuW(actions, MF_STRING, todoSettingsId, L"待办设置…");
         } else if (fence->portalRoot.empty()) {
             AppendMenuW(actions, MF_STRING, removeId, L"移出围栏");
             AppendMenuW(actions, MF_STRING, openFilesId, L"打开围栏文件夹");
@@ -4668,6 +5038,10 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         return 0;
     }
     case WM_SIZE:
+        if (wParam == SIZE_MINIMIZED && KeepFenceVisible(*fence)) {
+            if (!fence->holdingDesktop) ShowFenceAtDesktopDepth(*fence);
+            return 0;
+        }
         if (fence->quietResize) {
             ResizeFenceChildren(*fence, false);
             return 0;
@@ -4796,14 +5170,7 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
         if (item && fence->menuTheme.Draw(*item)) return TRUE;
         if (item && item->CtlID == listId && item->hwndItem == fence->list) {
-            if (TodoFence(*fence)) DrawTodoItem(*fence, *item);
-            else if (!GridView(*fence)) DrawFenceItem(*fence, *item);
-            return TRUE;
-        }
-        if (item && TodoFence(*fence) && item->hwndItem &&
-            (std::find(fence->todoViews.begin(), fence->todoViews.end(), item->hwndItem) != fence->todoViews.end() ||
-             item->hwndItem == fence->todoClear)) {
-            DrawTodoButton(*fence, *item);
+            if (!TodoFence(*fence) && !GridView(*fence)) DrawFenceItem(*fence, *item);
             return TRUE;
         }
         if (item && (item->hwndItem == fence->more || item->hwndItem == fence->addButton)) {
@@ -4823,6 +5190,25 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         const RECT header = HeaderRect(*fence);
         RECT overlap{};
         if (IntersectRect(&overlap, &paint.rcPaint, &header)) DrawHeader(*fence, memory);
+        if (TodoFence(*fence) && !fence->todoPluginView && !Collapsed(*fence) && !fence->appearance.hideItems) {
+            RECT area{};
+            GetClientRect(window, &area);
+            const int inset = ScaleForFence(*fence, 12);
+            const bool headerBottom = HeaderAnchoredBottom(*fence);
+            RECT body{area.left + inset,
+                      headerBottom ? area.top + inset : header.bottom + inset,
+                      area.right - inset,
+                      headerBottom ? header.top - inset : area.bottom - inset};
+            if (body.bottom > body.top && body.right > body.left) {
+                const int saved = SaveDC(memory);
+                if (fence->bodyFont) SelectObject(memory, fence->bodyFont);
+                SetBkMode(memory, TRANSPARENT);
+                SetTextColor(memory, BlendColor(fence->bodyColor, fence->backgroundText, 60));
+                DrawTextW(memory, L"未安装待办插件\r\n请在 设置 → 插件 → 待办设置 中安装 DeskFences.Todo.dll",
+                          -1, &body, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+                RestoreDC(memory, saved);
+            }
+        }
         DrawSidePane(*fence, memory);
         if (!IsRectEmpty(&fence->detailsHeader)) {
             const auto& header = fence->detailsHeader;
@@ -4918,24 +5304,6 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
             SetBkColor(context, fence->bodyColor);
             SetTextColor(context, fence->backgroundText);
             if (!fence->frosted.pixels.empty()) return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
-            return reinterpret_cast<LRESULT>(fence->backgroundBrush);
-        }
-        break;
-    case WM_CTLCOLORSTATIC:
-        if (TodoFence(*fence) && fence->backgroundBrush &&
-            reinterpret_cast<HWND>(lParam) == fence->todoDraft) {
-            const auto context = reinterpret_cast<HDC>(wParam);
-            SetBkColor(context, fence->bodyColor);
-            SetTextColor(context, fence->backgroundText);
-            return reinterpret_cast<LRESULT>(fence->backgroundBrush);
-        }
-        break;
-    case WM_CTLCOLOREDIT:
-        if (TodoFence(*fence) && fence->backgroundBrush &&
-            reinterpret_cast<HWND>(lParam) == fence->todoDraft) {
-            const auto context = reinterpret_cast<HDC>(wParam);
-            SetBkColor(context, fence->bodyColor);
-            SetTextColor(context, fence->backgroundText);
             return reinterpret_cast<LRESULT>(fence->backgroundBrush);
         }
         break;
@@ -5054,6 +5422,10 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
     case WM_MOVING: {
         fence->movingTitle = true;
         if (auto* bounds = reinterpret_cast<RECT*>(lParam)) {
+            if (fence->app.settingsOpen && fence->app.tray) {
+                MSG queued{};
+                while (PeekMessageW(&queued, fence->app.tray, desktopSync, desktopSync, PM_REMOVE)) {}
+            }
             POINT cursor{};
             if (GetCursorPos(&cursor)) {
                 const LONG width = bounds->right - bounds->left;
@@ -5162,7 +5534,27 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
             return 0;
         }
         break;
+    case WM_WINDOWPOSCHANGING: {
+        auto* pos = reinterpret_cast<WINDOWPOS*>(lParam);
+        if (pos && KeepFenceVisible(*fence) && !fence->holdingDesktop && !desktop::HideAllowed(window) &&
+            (IsWindowVisible(window) || IsIconic(window))) {
+            const bool iconic = pos->x == -32000 || pos->y == -32000;
+            const bool bury = !(pos->flags & SWP_NOZORDER) && pos->hwndInsertAfter == HWND_BOTTOM;
+            const bool sink = (pos->flags & SWP_HIDEWINDOW) || iconic || bury;
+            if (sink) {
+                pos->flags &= ~SWP_HIDEWINDOW;
+                pos->flags |= SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW;
+                WatchShowDesktop(fence->app);
+            }
+        }
+        break;
+    }
     case WM_SYSCOMMAND:
+        if ((wParam & 0xFFF0) == SC_MINIMIZE && KeepFenceVisible(*fence)) {
+            ShowFenceAtDesktopDepth(*fence);
+            WatchShowDesktop(fence->app);
+            return 0;
+        }
         if ((wParam & 0xFFF0) == SC_MAXIMIZE && fence->rolledUp) {
             ToggleRollup(*fence);
         }
@@ -5283,6 +5675,9 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
             DeleteObject(fence->backgroundBrush);
             fence->backgroundBrush = nullptr;
         }
+        if (fence->todoPluginView && fence->todoPlugin && fence->todoPlugin->destroy)
+            fence->todoPlugin->destroy(std::exchange(fence->todoPluginView, nullptr));
+        if (fence->todoPluginModule) FreeLibrary(std::exchange(fence->todoPluginModule, nullptr));
         if (fence->actions) DestroyMenu(fence->actions);
         if (fence->addMenu) DestroyMenu(fence->addMenu);
         if (fence->headingFont) DeleteObject(fence->headingFont);
@@ -5303,23 +5698,6 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
                 anchor.right,anchor.bottom+3,0,window,nullptr);
             fence->ownMenu = false;
             if (chosen) PostMessageW(window,WM_COMMAND,chosen,0);
-            return 0;
-        }
-        if (TodoFence(*fence) && command >= todoAllId && command <= todoDoneId) {
-            const todo::View views[]{todo::View::All, todo::View::Today, todo::View::Important, todo::View::Done};
-            fence->todoView = views[command - todoAllId];
-            RefreshTodoItems(*fence, false);
-            return 0;
-        }
-        if (TodoFence(*fence) && command == todoClearId) {
-            ClearTodoDone(*fence);
-            return 0;
-        }
-        if (TodoFence(*fence) && command == todoDraftId && HIWORD(wParam) == EN_CHANGE) {
-            return 0;
-        }
-        if (TodoFence(*fence) && command == listId && HIWORD(wParam) == LBN_DBLCLK) {
-            ToggleTodoItem(*fence);
             return 0;
         }
         if (command == addFilesId || command == addReferencesId) { ChooseFiles(*fence,command == addReferencesId); return 0; }
@@ -5359,18 +5737,6 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         }
         if (command >= firstMoveDisplayId && command < firstMoveDisplayId + fence->displayTargets.size()) {
             MoveFenceToDisplay(*fence, fence->displayTargets[command - firstMoveDisplayId]);
-            return 0;
-        }
-        if (command == todoSettingsId) {
-            plugins::OpenTodoSettings(fence->app.instance, window, fence->app.layoutFile);
-            const auto settings = plugins::ReadTodoSettings(fence->app.layoutFile);
-            for (const auto& item : fence->app.fences) {
-                if (TodoFence(*item)) RefreshTodoItems(*item, true);
-            }
-            const bool hasTodo = std::any_of(fence->app.fences.begin(), fence->app.fences.end(),
-                [](const auto& item) { return TodoFence(*item); });
-            if (settings.enabled && !hasTodo && fence->app.fences.size() < layout::maxFences)
-                CreateFenceFromTray(fence->app, FenceMonitor(*fence), true);
             return 0;
         }
         if (command == settingsId) {
@@ -5524,8 +5890,6 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
                 if (command == todoCreateId) {
                     OffsetRect(&newState.bounds, 32, 32);
                     newState.bounds = layout::FitToDisplay(newState.bounds);
-                    newState.desktopPage = ActivePage(fence->app,
-                        MonitorFromRect(&newState.bounds, MONITOR_DEFAULTTONEAREST));
                 }
                 if (command == portalId) {
                     const auto folder = portal::ChooseFolder(window);
@@ -5721,6 +6085,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     app.desktopMode = app.pageOptions.desktopMode;
     app.pinned = app.pageOptions.pinned;
     app.snap = app.pageOptions.snap;
+    if (const auto arranged = desktop::LoadIconAutoArrange(app.layoutFile)) {
+        app.autoArrange = *arranged;
+        app.autoArrangeKnown = true;
+    }
     app.desktopHost = desktop::FindHost();
     app.topology = desktop::ReadTopology();
     RestoreActivePages(app);
@@ -5743,11 +6111,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     } else {
         started = CreateFence(app, nullptr, showCommand) != nullptr;
     }
-    if (started && plugins::ReadTodoSettings(app.layoutFile).enabled &&
-        std::none_of(app.fences.begin(), app.fences.end(), [](const auto& item) { return TodoFence(*item); }) &&
-        app.fences.size() < layout::maxFences) {
-        CreateFenceFromTray(app, CursorMonitor(), true);
-    }
     if (started) {
         RefreshTabBars(app);
         WNDCLASSW trayWindow{};
@@ -5763,8 +6126,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
             CreateTrayIcon(app);
             UpdatePageInput(app);
             desktopSignalWindow = app.tray;
+            ReloadSnapshotAutomation(app);
+            if (app.autoArrangeKnown) desktop::SetIconAutoArrange(app.autoArrange);
             app.foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
                 nullptr, ForegroundChanged, 0, 0, WINEVENT_OUTOFCONTEXT);
+            const DWORD process = GetCurrentProcessId();
+            app.minimizeHook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND,
+                nullptr, DesktopKept, process, 0, WINEVENT_OUTOFCONTEXT);
+            app.cloakHook = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED,
+                nullptr, DesktopKept, process, 0, WINEVENT_OUTOFCONTEXT);
+            StartDesktopVisibility(app);
         }
         SyncDesktopIcons(app);
         UpdateRuleMonitoring(app);
@@ -5840,9 +6211,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     if (app.tray) {
         desktop::Unwatch(app.ruleWatches);
         desktopSignalWindow = nullptr;
-        if (app.foregroundHook) {
-            UnhookWinEvent(app.foregroundHook);
-        }
+        KillTimer(app.tray, showDesktopTimer);
+        StopDesktopVisibility(app);
+        if (app.foregroundHook) UnhookWinEvent(app.foregroundHook);
+        if (app.minimizeHook) UnhookWinEvent(app.minimizeHook);
+        if (app.cloakHook) UnhookWinEvent(app.cloakHook);
         auto icon = TrayIcon(app);
         Shell_NotifyIconW(NIM_DELETE, &icon);
         DestroyWindow(app.tray);

@@ -272,7 +272,7 @@ INT_PTR CALLBACK EditProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPara
         SendDlgItemMessageW(dialog, IDC_HEADER_HOVER_BACKGROUND, EM_SETLIMITTEXT, 7, 0);
         SendDlgItemMessageW(dialog, IDC_TITLE_FONT, EM_SETLIMITTEXT, LF_FACESIZE - 1, 0);
         SetDlgItemInt(dialog, IDC_HEADER_HEIGHT, editor->current.headerHeight, FALSE);
-        SetDlgItemInt(dialog, IDC_HEADER_OPACITY, editor->current.headerOpacity, FALSE);
+        SetDlgItemInt(dialog, IDC_HEADER_OPACITY, 100 - editor->current.headerOpacity, FALSE);
         SetDlgItemInt(dialog, IDC_HEADER_HOVER_OPACITY, editor->current.headerHoverOpacity, FALSE);
         SetDlgItemInt(dialog, IDC_ROLLUP_DURATION, editor->current.rollupDuration, FALSE);
         SetDlgItemInt(dialog, IDC_HEADER_HOVER_DURATION, editor->current.headerHoverDuration, FALSE);
@@ -435,7 +435,7 @@ INT_PTR CALLBACK EditProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPara
         style.rollupMotion = static_cast<layout::RollupMotion>(motion);
         style.dividerColor = *dividerColor;
         style.dividerWidth = divider;
-        style.headerOpacity = headerOpacity;
+        style.headerOpacity = 100 - headerOpacity;
         style.titleFont = font.data();
         editor->result = std::move(style);
         EndDialog(dialog, IDOK);
