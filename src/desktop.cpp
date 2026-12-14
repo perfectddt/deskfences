@@ -43,6 +43,13 @@ HWND FindHost() {
     return search.host ? search.host : (IsWindowVisible(shell) ? shell : nullptr);
 }
 
+bool IsShellDesktop(HWND window) {
+    wchar_t name[32]{};
+    return window && GetClassNameW(window, name, 32) &&
+        (!lstrcmpW(name, L"WorkerW") || !lstrcmpW(name, L"Progman") ||
+         !lstrcmpW(name, L"SHELLDLL_DefView"));
+}
+
 HWND FindIconList() {
     const auto host = FindHost();
     if (!host) return nullptr;
@@ -50,9 +57,33 @@ HWND FindIconList() {
     return view ? FindWindowExW(view, nullptr, L"SysListView32", nullptr) : nullptr;
 }
 
+HWND DesktopSurface() {
+    const HWND host = FindHost();
+    if (!host) return nullptr;
+    // Parent to the view itself so a later WorkerW split carries the fence with the icons.
+    const HWND view = FindWindowExW(host, nullptr, L"SHELLDLL_DefView", nullptr);
+    return view ? view : host;
+}
+
 void PlaceAboveHost(HWND host, std::span<const HWND> windows, bool redraw) {
     const UINT flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
         (redraw ? 0 : SWP_NOREDRAW);
+    HWND parent = nullptr;
+    for (const HWND window : windows) {
+        if (IsWindow(window) && GetParent(window)) {
+            parent = GetParent(window);
+            break;
+        }
+    }
+    if (parent) {
+        // Siblings of the icon view: stay above the icons and below any other desktop child.
+        HWND after = HWND_TOP;
+        for (const HWND window : windows) {
+            if (!IsWindowVisible(window) || IsIconic(window) || GetParent(window) != parent) continue;
+            if (SetWindowPos(window, after, 0, 0, 0, 0, flags)) after = window;
+        }
+        return;
+    }
     if (!host || !IsWindow(host)) {
         for (const auto window : windows) {
             if (IsWindowVisible(window)) {
@@ -69,9 +100,7 @@ void PlaceAboveHost(HWND host, std::span<const HWND> windows, bool redraw) {
         if (std::find(windows.begin(), windows.end(), candidate) != windows.end()) continue;
         // The wallpaper WorkerW sits above the icon host and would cover a fence,
         // while the icons themselves stay visible. Stay under real windows instead.
-        wchar_t name[32]{};
-        if (GetClassNameW(candidate, name, 32) &&
-            (!lstrcmpW(name, L"WorkerW") || !lstrcmpW(name, L"Progman"))) continue;
+        if (IsShellDesktop(candidate)) continue;
         above = candidate;
         break;
     }
@@ -107,11 +136,75 @@ bool CoveredByDesktop(HWND host, HWND window) {
         }
         if ((GetWindowLongPtrW(candidate, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) break;
         if (!seen || !IsWindowVisible(candidate) || IsIconic(candidate)) continue;
-        wchar_t name[32]{};
-        if (GetClassNameW(candidate, name, 32) &&
-            (!lstrcmpW(name, L"WorkerW") || !lstrcmpW(name, L"Progman"))) return true;
+        if (IsShellDesktop(candidate)) return true;
     }
     return host && IsWindow(host) && !seen;
+}
+
+bool HostedOnDesktop(HWND window) {
+    return IsWindow(window) && IsShellDesktop(GetParent(window));
+}
+
+bool CoveredOnDesktop(HWND window) {
+    const HWND parent = GetParent(window);
+    if (!IsShellDesktop(parent)) return false;
+    for (HWND sibling = GetWindow(window, GW_HWNDPREV); sibling;
+         sibling = GetWindow(sibling, GW_HWNDPREV)) {
+        if (GetParent(sibling) != parent) continue;
+        wchar_t name[32]{};
+        if (!GetClassNameW(sibling, name, 32)) continue;
+        if (!lstrcmpW(name, L"SysListView32") || !lstrcmpW(name, L"SHELLDLL_DefView")) return true;
+    }
+    return false;
+}
+
+void AttachToDesktop(HWND window) {
+    const HWND surface = DesktopSurface();
+    if (!surface || !IsWindow(window) || GetParent(window) == surface) return;
+    RECT screen{};
+    if (!GetWindowRect(window, &screen)) return;
+    const bool iconic = IsIconic(window);
+    if (iconic) {
+        const auto style = GetWindowLongPtrW(window, GWL_STYLE);
+        if (style & WS_MINIMIZE) SetWindowLongPtrW(window, GWL_STYLE, style & ~WS_MINIMIZE);
+    }
+    // Reparenting a visible window can hide it; allow that one transition.
+    SetHideAllowed(window, true);
+    SetParent(window, surface);
+    const auto style = GetWindowLongPtrW(window, GWL_STYLE);
+    if ((style & WS_CHILD) == 0)
+        SetWindowLongPtrW(window, GWL_STYLE, (style | WS_CHILD) & ~static_cast<LONG_PTR>(WS_POPUP));
+    SetHideAllowed(window, false);
+    POINT origin{screen.left, screen.top};
+    ScreenToClient(surface, &origin);
+    const UINT flags = SWP_NOACTIVATE | SWP_NOZORDER | (iconic ? SWP_SHOWWINDOW : 0);
+    SetWindowPos(window, nullptr, origin.x, origin.y,
+        std::max(1L, screen.right - screen.left), std::max(1L, screen.bottom - screen.top), flags);
+}
+
+void DetachFromDesktop(HWND window) {
+    if (!IsWindow(window) || !GetParent(window)) return;
+    RECT screen{};
+    if (!GetWindowRect(window, &screen)) return;
+    SetHideAllowed(window, true);
+    SetParent(window, nullptr);
+    const auto style = GetWindowLongPtrW(window, GWL_STYLE);
+    if (style & WS_CHILD)
+        SetWindowLongPtrW(window, GWL_STYLE, (style & ~static_cast<LONG_PTR>(WS_CHILD)) | WS_POPUP);
+    SetHideAllowed(window, false);
+    SetWindowPos(window, HWND_TOP, screen.left, screen.top,
+        std::max(1L, screen.right - screen.left), std::max(1L, screen.bottom - screen.top),
+        SWP_NOACTIVATE);
+}
+
+bool SinksBelowDesktop(HWND insertAfter) {
+    return insertAfter == HWND_BOTTOM || insertAfter == HWND_NOTOPMOST || IsShellDesktop(insertAfter);
+}
+
+void MoveOnScreen(HWND window, int x, int y, int width, int height, UINT flags) {
+    POINT origin{x, y};
+    if (const HWND parent = GetParent(window)) ScreenToClient(parent, &origin);
+    SetWindowPos(window, nullptr, origin.x, origin.y, width, height, flags | SWP_NOZORDER);
 }
 
 void SetToolWindow(HWND window, bool enabled) {
@@ -242,11 +335,84 @@ std::optional<bool> LoadIconAutoArrange(const std::filesystem::path& layoutFile)
     return std::nullopt;
 }
 
-bool SaveIconAutoArrange(const std::filesystem::path& layoutFile, bool enabled) {
+bool WriteIconArrange(const std::filesystem::path& layoutFile, std::string_view body) {
     if (layoutFile.empty()) return false;
     std::ofstream output(IconArrangeFile(layoutFile), std::ios::binary | std::ios::trunc);
-    output << (enabled ? "autoArrange=1\n" : "autoArrange=0\n");
+    output << body;
     return static_cast<bool>(output);
+}
+
+bool SaveIconAutoArrange(const std::filesystem::path& layoutFile, bool enabled) {
+    if (layoutFile.empty()) return false;
+    std::string kept;
+    {
+        std::ifstream input(IconArrangeFile(layoutFile));
+        std::string line;
+        while (std::getline(input, line))
+            if (line.rfind("autoArrange=", 0) != 0 && !line.empty()) kept += line + "\n";
+    }
+    kept += enabled ? "autoArrange=1\n" : "autoArrange=0\n";
+    return WriteIconArrange(layoutFile, kept);
+}
+
+void SetIconSnap(bool enabled) {
+    WithDesktopFolder([enabled](IFolderView2& folder) {
+        const DWORD flags = enabled ? static_cast<DWORD>(FWF_SNAPTOGRID) : 0;
+        return SUCCEEDED(folder.SetCurrentFolderFlags(FWF_SNAPTOGRID, flags));
+    });
+}
+
+bool IconSnap() {
+    bool snapped = false;
+    WithDesktopFolder([&snapped](IFolderView2& folder) {
+        DWORD flags = 0;
+        if (FAILED(folder.GetCurrentFolderFlags(&flags))) return false;
+        snapped = (flags & FWF_SNAPTOGRID) != 0;
+        return true;
+    });
+    return snapped;
+}
+
+void HoldIconSnap(const std::filesystem::path& layoutFile) {
+    if (layoutFile.empty()) return;
+    const auto file = IconArrangeFile(layoutFile);
+    std::string kept;
+    std::optional<bool> existing;
+    {
+        std::ifstream input(file);
+        std::string line;
+        while (std::getline(input, line)) {
+            if (line == "snapHeld=1") existing = true;
+            else if (line == "snapHeld=0") existing = false;
+            else if (!line.empty()) kept += line + "\n";
+        }
+    }
+    // A second hold must not record the value it already turned off.
+    if (!existing) existing = IconSnap();
+    kept += *existing ? "snapHeld=1\n" : "snapHeld=0\n";
+    std::ofstream output(file, std::ios::binary | std::ios::trunc);
+    output << kept;
+    SetIconSnap(false);
+}
+
+void ReleaseIconSnap(const std::filesystem::path& layoutFile) {
+    if (layoutFile.empty()) return;
+    const auto file = IconArrangeFile(layoutFile);
+    std::string kept;
+    std::optional<bool> held;
+    {
+        std::ifstream input(file);
+        std::string line;
+        while (std::getline(input, line)) {
+            if (line == "snapHeld=1") held = true;
+            else if (line == "snapHeld=0") held = false;
+            else if (!line.empty()) kept += line + "\n";
+        }
+    }
+    if (!held) return;
+    std::ofstream output(file, std::ios::binary | std::ios::trunc);
+    output << kept;
+    SetIconSnap(*held);
 }
 
 bool SamePath(const std::filesystem::path& left, const std::filesystem::path& right) {

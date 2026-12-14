@@ -11,8 +11,9 @@ inline constexpr std::size_t maxManifestBytes = 16 * 1024;
 inline constexpr std::size_t maxTextLength = 65536;
 inline constexpr std::string_view bundledNotesId = "notes";
 inline constexpr std::string_view bundledSearchId = "fence-search";
+inline constexpr std::string_view todoPluginId = "todo";
 
-enum class PanelKind { Text, FenceSearch };
+enum class PanelKind { Text, FenceSearch, Todo };
 
 struct Package {
     std::string id;
@@ -44,6 +45,8 @@ public:
     std::filesystem::path ConfigDirectory() const;
     std::filesystem::path Root() const;
     std::filesystem::path NotesFile() const;
+    // A fence plugin's DLL lives here only after the user installs that plugin.
+    std::filesystem::path ModuleFile(std::string_view id) const;
 
 private:
     std::filesystem::path root_;

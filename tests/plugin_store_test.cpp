@@ -65,6 +65,9 @@ int main() {
         Expect(store.Install(search) == InstallResult::Success && store.Uninstall("notes") &&
                store.Uninstall("fence-search"), "imported plugins can be removed");
         Expect(store.Install(Manifest("work", 1, "fence-search")) == InstallResult::Invalid, "external panels stay declarative");
+        Expect(store.Install(Manifest("todo", 1, "todo")) == InstallResult::Success, "todo imports as a plugin");
+        Expect(store.ModuleFile("todo").filename() == L"plugin-todo.dll", "todo module has its own path");
+        Expect(store.Uninstall("todo"), "todo plugin can be removed");
         Expect(store.Install(Manifest("../work", 1)) == InstallResult::Invalid, "invalid ID");
         Expect(store.Install(Manifest("work", 1, "exe")) == InstallResult::Invalid, "unsupported panel");
         auto badApi = manifest;

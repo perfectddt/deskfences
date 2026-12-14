@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <cwchar>
+#include <initializer_list>
 
 #ifndef GET_X_LPARAM
 #define GET_X_LPARAM(value) (static_cast<int>(static_cast<short>(LOWORD(value))))
@@ -33,7 +34,27 @@ struct Session {
     bool syncing = false;
     bool result = false;
     int page = 0;
+    int mapColumn = 0;
+    int mapRow = 0;
+    HDC mapDc = nullptr;
+    HBITMAP mapBits = nullptr;
+    HGDIOBJ mapOld = nullptr;
+    SIZE mapSize{};
 };
+
+constexpr int mapColumns = 18;
+constexpr int mapRows = 12;
+
+void ReleaseMap(Session& session) {
+    if (!session.mapDc) return;
+    SelectObject(session.mapDc, session.mapOld);
+    DeleteObject(session.mapBits);
+    DeleteDC(session.mapDc);
+    session.mapDc = nullptr;
+    session.mapBits = nullptr;
+    session.mapOld = nullptr;
+    session.mapSize = {};
+}
 
 COLORREF Hsv(double hue, double saturation, double value) {
     const double chroma = value * saturation;
@@ -129,38 +150,63 @@ void FillGradient(HDC dc, const RECT& rect, COLORREF left, COLORREF right) {
     GradientFill(dc, vertex, 2, &span, 1, GRADIENT_FILL_RECT_H);
 }
 
-void PaintMap(const DRAWITEMSTRUCT& item, COLORREF color) {
-    const RECT& rect = item.rcItem;
-    const int columns = 18, rows = 12;
+COLORREF MapCellColor(int column, int row) {
+    return Hsv(column * 360.0 / mapColumns, 0.55 + 0.45 * (1.0 - row / (mapRows - 1.0)),
+        1.0 - 0.75 * row / (mapRows - 1.0));
+}
+
+void MapCellAt(const RECT& rect, POINT point, int& column, int& row) {
     const int width = std::max(1L, rect.right - rect.left), height = std::max(1L, rect.bottom - rect.top);
+    column = std::clamp(static_cast<int>((point.x - rect.left) * mapColumns / width), 0, mapColumns - 1);
+    row = std::clamp(static_cast<int>((point.y - rect.top) * mapRows / height), 0, mapRows - 1);
+}
+
+void SnapMap(Session& session) {
     double hue = 0, saturation = 0, value = 0;
-    HsvOf(color, hue, saturation, value);
-    for (int row = 0; row < rows; ++row) {
-        for (int column = 0; column < columns; ++column) {
-            const COLORREF cell = Hsv(column * 360.0 / columns, 0.55 + 0.45 * (1.0 - row / (rows - 1.0)),
-                1.0 - 0.75 * row / (rows - 1.0));
-            RECT box{rect.left + column * width / columns, rect.top + row * height / rows,
-                rect.left + (column + 1) * width / columns, rect.top + (row + 1) * height / rows};
-            SetDCBrushColor(item.hDC, cell);
-            FillRect(item.hDC, &box, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    HsvOf(session.color, hue, saturation, value);
+    int column = static_cast<int>(std::lround(hue / (360.0 / mapColumns)));
+    if (column >= mapColumns) column = 0;
+    session.mapColumn = std::clamp(column, 0, mapColumns - 1);
+    // Cells darken by 0.75 across the grid, not all the way to black. Inverting the
+    // other way parks the frame a quarter of the way above the cell that was chosen.
+    const double span = std::clamp((1.0 - value) / 0.75, 0.0, 1.0);
+    session.mapRow = std::clamp(static_cast<int>(std::lround(span * (mapRows - 1))), 0, mapRows - 1);
+    (void)saturation;
+}
+
+void PaintCells(HDC dc, int width, int height) {
+    for (int row = 0; row < mapRows; ++row) {
+        for (int column = 0; column < mapColumns; ++column) {
+            RECT box{column * width / mapColumns, row * height / mapRows,
+                (column + 1) * width / mapColumns, (row + 1) * height / mapRows};
+            SetDCBrushColor(dc, MapCellColor(column, row));
+            FillRect(dc, &box, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         }
     }
-    const int column = std::clamp(static_cast<int>(hue / 360.0 * columns), 0, columns - 1);
-    const int row = std::clamp(static_cast<int>((1.0 - value) * (rows - 1)), 0, rows - 1);
-    RECT mark{rect.left + column * width / columns, rect.top + row * height / rows,
-        rect.left + (column + 1) * width / columns, rect.top + (row + 1) * height / rows};
+}
+
+void PaintMap(Session& session, const DRAWITEMSTRUCT& item) {
+    const RECT& rect = item.rcItem;
+    const int width = std::max(1L, rect.right - rect.left), height = std::max(1L, rect.bottom - rect.top);
+    if (!session.mapBits || session.mapSize.cx != width || session.mapSize.cy != height) {
+        ReleaseMap(session);
+        session.mapDc = CreateCompatibleDC(item.hDC);
+        session.mapBits = CreateCompatibleBitmap(item.hDC, width, height);
+        if (session.mapDc && session.mapBits) {
+            session.mapOld = SelectObject(session.mapDc, session.mapBits);
+            session.mapSize = {width, height};
+            PaintCells(session.mapDc, width, height);
+        }
+    }
+    if (session.mapBits) BitBlt(item.hDC, rect.left, rect.top, width, height, session.mapDc, 0, 0, SRCCOPY);
+    else PaintCells(item.hDC, width, height);
+    RECT mark{rect.left + session.mapColumn * width / mapColumns, rect.top + session.mapRow * height / mapRows,
+        rect.left + (session.mapColumn + 1) * width / mapColumns,
+        rect.top + (session.mapRow + 1) * height / mapRows};
     SetDCPenColor(item.hDC, RGB(255, 255, 255));
     SelectObject(item.hDC, GetStockObject(DC_PEN));
     SelectObject(item.hDC, GetStockObject(NULL_BRUSH));
     Rectangle(item.hDC, mark.left, mark.top, mark.right, mark.bottom);
-}
-
-COLORREF MapColor(const RECT& rect, POINT point) {
-    const int columns = 18, rows = 12;
-    const int width = std::max(1L, rect.right - rect.left), height = std::max(1L, rect.bottom - rect.top);
-    const int column = std::clamp(static_cast<int>((point.x - rect.left) * columns / width), 0, columns - 1);
-    const int row = std::clamp(static_cast<int>((point.y - rect.top) * rows / height), 0, rows - 1);
-    return Hsv(column * 360.0 / columns, 0.55 + 0.45 * (1.0 - row / (rows - 1.0)), 1.0 - 0.75 * row / (rows - 1.0));
 }
 
 void PaintHueMap(const DRAWITEMSTRUCT& item, COLORREF color) {
@@ -270,6 +316,12 @@ std::optional<COLORREF> WheelColor(const RECT& rect, POINT point, COLORREF curre
     return std::nullopt;
 }
 
+void InvalidateColor(HWND dialog, std::initializer_list<int> ids) {
+    for (const int id : ids) {
+        if (const auto control = GetDlgItem(dialog, id)) InvalidateRect(control, nullptr, FALSE);
+    }
+}
+
 void Refresh(HWND dialog, Session& session, bool numbers) {
     session.syncing = true;
     if (numbers) {
@@ -279,14 +331,34 @@ void Refresh(HWND dialog, Session& session, bool numbers) {
     }
     SetDlgItemTextW(dialog, hexBox, Hex(session.color).c_str());
     session.syncing = false;
-    for (const int id : {basicMap, basicGray, hueMap, hueBar, wheel, newSwatch}) {
-        if (const auto control = GetDlgItem(dialog, id)) InvalidateRect(control, nullptr, FALSE);
-    }
+    InvalidateColor(dialog, {basicMap, basicGray, hueMap, hueBar, wheel, newSwatch});
 }
 
-void SetColor(HWND dialog, Session& session, COLORREF color, bool numbers) {
+void SetColor(HWND dialog, Session& session, COLORREF color, bool numbers, bool snap = true) {
+    if (session.color == color && !numbers) return;
     session.color = color;
+    if (snap) SnapMap(session);
     Refresh(dialog, session, numbers);
+}
+
+void ShowNumbers(HWND dialog, Session& session) {
+    session.syncing = true;
+    SetDlgItemInt(dialog, redBox, GetRValue(session.color), FALSE);
+    SetDlgItemInt(dialog, greenBox, GetGValue(session.color), FALSE);
+    SetDlgItemInt(dialog, blueBox, GetBValue(session.color), FALSE);
+    SetDlgItemTextW(dialog, hexBox, Hex(session.color).c_str());
+    session.syncing = false;
+}
+
+void PreviewColor(HWND dialog, Session& session, COLORREF color, int control) {
+    const bool changed = session.color != color;
+    session.color = color;
+    if (changed) ShowNumbers(dialog, session);
+    if (control == basicGray) SnapMap(session);
+    InvalidateColor(dialog, !changed ? std::initializer_list<int>{control}
+        : control == basicGray ? std::initializer_list<int>{basicGray, basicMap, newSwatch}
+        : control == hueBar ? std::initializer_list<int>{hueBar, hueMap, newSwatch}
+        : std::initializer_list<int>{control, newSwatch});
 }
 
 std::optional<COLORREF> ReadChannels(HWND dialog) {
@@ -324,6 +396,7 @@ INT_PTR CALLBACK Proc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
         SendDlgItemMessageW(dialog, hexBox, EM_SETLIMITTEXT, 7, 0);
         session.page = pageBasic;
         ShowPage(dialog, session.page);
+        SnapMap(session);
         Refresh(dialog, session, true);
         InvalidateRect(GetDlgItem(dialog, oldSwatch), nullptr, FALSE);
         return TRUE;
@@ -332,9 +405,18 @@ INT_PTR CALLBACK Proc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
     if (!session) return FALSE;
     if (message == WM_DRAWITEM) {
         const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
-        if (item.CtlID == basicMap) PaintMap(item, session->color);
+        if (item.CtlID == basicMap) PaintMap(*session, item);
         else if (item.CtlID == basicGray) {
             FillGradient(item.hDC, item.rcItem, RGB(255, 255, 255), RGB(0, 0, 0));
+            const COLORREF color = session->color;
+            if (GetRValue(color) == GetGValue(color) && GetGValue(color) == GetBValue(color)) {
+                const int width = std::max(1L, item.rcItem.right - item.rcItem.left);
+                const int x = item.rcItem.left + (255 - GetRValue(color)) * (width - 1) / 255;
+                SetDCPenColor(item.hDC, RGB(255, 255, 255));
+                SelectObject(item.hDC, GetStockObject(DC_PEN));
+                MoveToEx(item.hDC, x, item.rcItem.top, nullptr);
+                LineTo(item.hDC, x, item.rcItem.bottom);
+            }
         } else if (item.CtlID == hueMap) PaintHueMap(item, session->color);
         else if (item.CtlID == hueBar) PaintHueBar(item, session->color);
         else if (item.CtlID == wheel) PaintWheel(item, session->color);
@@ -358,30 +440,51 @@ INT_PTR CALLBACK Proc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
         };
         RECT bounds{};
         std::optional<COLORREF> picked;
+        int pickedControl = 0;
         if (hit(basicMap)) {
             GetClientRect(GetDlgItem(dialog, basicMap), &bounds);
-            picked = MapColor(bounds, point);
+            int column = 0, row = 0;
+            MapCellAt(bounds, point, column, row);
+            session->mapColumn = column;
+            session->mapRow = row;
+            picked = MapCellColor(column, row);
+            pickedControl = basicMap;
         } else if (hit(basicGray)) {
             GetClientRect(GetDlgItem(dialog, basicGray), &bounds);
-            const int shade = 255 - std::clamp(static_cast<int>(point.x * 255 / std::max(1L, bounds.right - 1)), 0, 255);
+            const int width = std::max(1L, bounds.right - bounds.left);
+            const int shade = 255 - std::clamp(static_cast<int>((point.x - bounds.left) * 255 / std::max(1, width - 1)), 0, 255);
             picked = RGB(shade, shade, shade);
+            pickedControl = basicGray;
         } else if (hit(hueMap)) {
             GetClientRect(GetDlgItem(dialog, hueMap), &bounds);
             picked = HueMapColor(bounds, point, session->color);
+            pickedControl = hueMap;
         } else if (hit(hueBar)) {
             GetClientRect(GetDlgItem(dialog, hueBar), &bounds);
             picked = HueBarColor(bounds, point, session->color);
+            pickedControl = hueBar;
         } else if (hit(wheel)) {
             GetClientRect(GetDlgItem(dialog, wheel), &bounds);
             picked = WheelColor(bounds, point, session->color);
+            pickedControl = wheel;
         }
         if (!picked) {
             if (message == WM_LBUTTONUP && GetCapture() == dialog) ReleaseCapture();
             return FALSE;
         }
-        SetColor(dialog, *session, *picked, true);
-        if (message == WM_LBUTTONUP) ReleaseCapture();
-        else SetCapture(dialog);
+        if (message == WM_LBUTTONUP) {
+            session->color = *picked;
+            if (pickedControl != basicMap) SnapMap(*session);
+            Refresh(dialog, *session, true);
+            ReleaseCapture();
+        } else {
+            PreviewColor(dialog, *session, *picked, pickedControl);
+            SetCapture(dialog);
+        }
+        return TRUE;
+    }
+    if (message == WM_DESTROY) {
+        ReleaseMap(*session);
         return TRUE;
     }
     if (message != WM_COMMAND || session->syncing) return FALSE;

@@ -293,6 +293,14 @@ INT_PTR CALLBACK Page(HWND window, UINT message, WPARAM, LPARAM parameter) {
 }
 
 int main() {
+    const RECT work{0, 0, 1920, 1040};
+    const SIZE size{160, 48};
+    const RECT top = pages::PlaceIndicator(work, size, 1, 0, 0);
+    const RECT custom = pages::PlaceIndicator(work, size, 9, 0, 1000);
+    if (top.left != (1920 - 160) / 2 || top.top != 24 || custom.left != 0 || custom.top != 1040 - 48) {
+        std::cerr << "page indicator anchors are wrong\n";
+        return 1;
+    }
     INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_TAB_CLASSES};
     InitCommonControlsEx(&controls);
     const auto instance = GetModuleHandleW(nullptr);

@@ -1,2 +1,5 @@
 /build/
 /.wix/
+/.lh/
+/dialog-error.txt
+/todo-plugin-*/

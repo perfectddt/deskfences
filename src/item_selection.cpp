@@ -31,6 +31,15 @@ void Notify(HWND list) {
     InvalidateRect(list,nullptr,FALSE);
     PostMessageW(GetParent(list),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(list),LBN_SELCHANGE),reinterpret_cast<LPARAM>(list));
 }
+bool ShellHosted(HWND window) {
+    for (HWND parent = GetParent(window); parent; parent = GetParent(parent)) {
+        wchar_t name[32]{};
+        if (!GetClassNameW(parent, name, 32)) continue;
+        if (!lstrcmpW(name, L"WorkerW") || !lstrcmpW(name, L"Progman") ||
+            !lstrcmpW(name, L"SHELLDLL_DefView")) return true;
+    }
+    return false;
+}
 RECT Rectangle(const State& state) {
     const LONG startY = state.start.y - (state.geometry.offset() - state.offset);
     return {std::min(state.start.x,state.end.x),std::min(startY,state.end.y),
@@ -134,7 +143,7 @@ LRESULT CALLBACK Proc(HWND list,UINT message,WPARAM wParam,LPARAM lParam,UINT_PT
             const auto rect = state.geometry.item(index);
             if (PtInRect(&rect,point)) { hit=index; break; }
         }
-        SetFocus(list);
+        if (!ShellHosted(list)) SetFocus(list);
         if (hit >= 0) {
             if (message == WM_LBUTTONDBLCLK) {
                 CancelItemPress(list,state);

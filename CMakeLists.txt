@@ -6,9 +6,9 @@ add_executable(DeskFences WIN32 src/main.cpp src/app_icon.rc src/appearance.cpp 
     src/desktop_monitor.cpp src/desktop_picker.cpp src/desktop_placement.cpp src/desktop_rule.cpp src/dialog_style.cpp
     src/desktop_picker.rc src/rule_store.cpp src/fence_icons.cpp src/fence_search.cpp src/layout.cpp src/peek_shortcut.cpp src/peek_shortcut.rc
     src/plugin_store.cpp src/plugins.cpp src/plugins.rc src/org_tasks.cpp src/todo_tasks.cpp
-    src/portal.cpp src/portal_drop.cpp src/fence_files.cpp src/shell_menu.cpp src/shell_menu.rc
+    src/portal.cpp src/portal_drop.cpp src/fence_files.cpp src/fence_shell.cpp src/shell_menu.cpp src/shell_menu.rc
     src/snapshots.cpp src/snapshots.rc src/wallpaper.cpp src/wallpaper.rc src/settings.cpp src/settings.rc
-    src/desktop_pages.cpp src/desktop_pages.rc src/organizer.cpp src/organizer.rc
+    src/desktop_pages.cpp src/desktop_pages.rc src/icon_pages.cpp src/organizer.cpp src/organizer.rc
     src/appearance_templates.cpp src/appearance_templates.rc src/item_selection.cpp src/menu_style.cpp
     src/ui_theme.cpp src/ui_theme_editor.cpp src/ui_theme.rc)
 set_property(SOURCE src/app_icon.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/deskfences.ico")
@@ -23,7 +23,7 @@ target_compile_features(DeskFencesTodo PRIVATE cxx_std_20)
 target_compile_definitions(DeskFencesTodo PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX WINVER=0x0A00 _WIN32_WINNT=0x0A00)
 target_include_directories(DeskFencesTodo PRIVATE src)
-target_link_libraries(DeskFencesTodo PRIVATE user32 gdi32 shell32 ole32 uuid comctl32)
+target_link_libraries(DeskFencesTodo PRIVATE user32 gdi32 shell32 ole32 uuid comctl32 uxtheme windowscodecs)
 set_target_properties(DeskFencesTodo PROPERTIES OUTPUT_NAME DeskFences.Todo PREFIX "" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 if(MSVC)
     target_compile_options(DeskFencesTodo PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4;/utf-8>)
@@ -136,6 +136,14 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME DesktopRule COMMAND DeskFencesDesktopRuleTest)
 
+    add_executable(DeskFencesIconPagesTest tests/icon_pages_test.cpp src/icon_pages.cpp src/desktop.cpp)
+    target_compile_features(DeskFencesIconPagesTest PRIVATE cxx_std_20)
+    target_compile_definitions(DeskFencesIconPagesTest PRIVATE NOMINMAX UNICODE _UNICODE WIN32_LEAN_AND_MEAN
+        WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+    target_include_directories(DeskFencesIconPagesTest PRIVATE src)
+    target_link_libraries(DeskFencesIconPagesTest PRIVATE user32 shell32 ole32 uuid)
+    add_test(NAME IconPages COMMAND DeskFencesIconPagesTest)
+
     add_executable(DeskFencesDesktopPlacementTest tests/desktop_placement_test.cpp src/desktop_placement.cpp)
     target_compile_features(DeskFencesDesktopPlacementTest PRIVATE cxx_std_20)
     target_compile_definitions(DeskFencesDesktopPlacementTest PRIVATE NOMINMAX UNICODE _UNICODE WINVER=0x0A00)
@@ -184,12 +192,13 @@ if(BUILD_TESTING)
 
     add_executable(DeskFencesTodoPluginTest tests/todo_plugin_test.cpp
         src/plugins.cpp src/plugins.rc src/plugin_store.cpp src/org_tasks.cpp src/todo_tasks.cpp
-        src/fence_search.cpp src/dialog_style.cpp src/ui_theme.cpp)
+        src/fence_search.cpp src/dialog_style.cpp src/ui_theme.cpp
+        src/color_picker.cpp src/wallpaper.cpp)
     target_compile_features(DeskFencesTodoPluginTest PRIVATE cxx_std_20)
     target_compile_definitions(DeskFencesTodoPluginTest PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
         UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
     target_include_directories(DeskFencesTodoPluginTest PRIVATE src)
-    target_link_libraries(DeskFencesTodoPluginTest PRIVATE user32 gdi32 shell32 ole32 uuid comctl32 comdlg32 dwmapi uxtheme psapi)
+    target_link_libraries(DeskFencesTodoPluginTest PRIVATE user32 gdi32 shell32 ole32 uuid comctl32 comdlg32 dwmapi uxtheme psapi windowscodecs msimg32)
     add_dependencies(DeskFencesTodoPluginTest DeskFencesTodo)
     if(MSVC)
         target_compile_options(DeskFencesTodoPluginTest PRIVATE /utf-8)

@@ -50,6 +50,23 @@ std::filesystem::path PathFor(const std::filesystem::path& root, const wchar_t* 
     return root / folder / (L"plugin-" + std::wstring(id.begin(), id.end()) + extension);
 }
 
+bool RetireFile(const std::filesystem::path& file) {
+    std::error_code error;
+    if (!std::filesystem::exists(file, error)) return !error;
+    std::filesystem::remove(file, error);
+    if (!error) return true;
+    // A loaded DLL cannot be deleted, but Windows still allows it to be renamed.
+    auto retired = file;
+    retired += L".retired";
+    std::error_code cleanup;
+    std::filesystem::remove(retired, cleanup);
+    error.clear();
+    std::filesystem::rename(file, retired, error);
+    if (error) return false;
+    std::filesystem::remove(retired, cleanup);
+    return true;
+}
+
 bool SaveBytes(const std::filesystem::path& file, std::string_view content) {
     return storage::WriteAtomically(file, [content](std::ostream& output) {
         output.write(content.data(), static_cast<std::streamsize>(content.size()));
@@ -87,6 +104,8 @@ std::optional<Package> Parse(std::string_view manifest) {
     PanelKind panel = PanelKind::Text;
     if (id == bundledSearchId && fields["panel"] == "fence-search") {
         panel = PanelKind::FenceSearch;
+    } else if (id == todoPluginId && fields["panel"] == "todo") {
+        panel = PanelKind::Todo;
     } else if (fields["panel"] != "text") {
         return std::nullopt;
     }
@@ -168,8 +187,16 @@ bool Store::SetEnabled(std::string_view id, bool enabled) const {
 }
 
 bool Store::Uninstall(std::string_view id) const {
-    if (root_.empty() || !ValidId(id) || !SetEnabled(id, false)) return false;
+    if (root_.empty() || !ValidId(id)) return false;
     std::error_code error;
+    const auto module = PathFor(root_, L"modules", id, L".dll");
+    if (std::filesystem::exists(module, error)) {
+        if (!RetireFile(module)) return false;
+    } else if (error) {
+        return false;
+    }
+    if (!SetEnabled(id, false)) return false;
+    error.clear();
     return std::filesystem::remove(PathFor(root_, L"installed", id, L".ini"), error) && !error;
 }
 
@@ -216,6 +243,11 @@ std::filesystem::path Store::Root() const {
 
 std::filesystem::path Store::NotesFile() const {
     return root_.empty() ? std::filesystem::path{} : PathFor(root_, L"data", bundledNotesId, L".txt");
+}
+
+std::filesystem::path Store::ModuleFile(std::string_view id) const {
+    if (root_.empty() || !ValidId(id)) return {};
+    return PathFor(root_, L"modules", id, L".dll");
 }
 
 bool Store::SaveNotes(std::string_view id, std::wstring_view notes) const {

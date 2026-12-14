@@ -486,6 +486,9 @@ std::uint32_t FadeOpacity(std::uint32_t from, std::uint32_t to, ULONGLONG elapse
 }
 
 bool ApplyOpacity(HWND window, std::uint32_t percent) {
+    // Layered children of the desktop view stop being drawn once they are taller
+    // than a title bar. Keep the saved opacity, but paint those fences opaque.
+    if (GetParent(window)) percent = layout::maximumOpacity;
     const LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
     const bool layered = percent < layout::maximumOpacity;
     const LONG_PTR changed = layered ? style | WS_EX_LAYERED : style & ~WS_EX_LAYERED;

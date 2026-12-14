@@ -195,6 +195,13 @@ struct DateRule {
     std::wstring end;
 };
 
+// The headline levels a level: filter accepts, as a closed range. One that is not
+// understood accepts nothing.
+struct LevelRule {
+    int low = 1;
+    int high = 12;
+};
+
 struct Query {
     std::vector<std::wstring> status;
     wchar_t priority = 0;
@@ -202,6 +209,10 @@ struct Query {
     std::vector<std::wstring> files;
     bool filesAny = false;
     std::vector<DateRule> dates;
+    std::vector<LevelRule> levels;
+    // Parent titles. An empty one asks for an entry with no headline above it.
+    std::vector<std::wstring> parents;
+    std::vector<std::wstring> ancestors;
     std::vector<std::vector<std::wstring>> groups;
     std::vector<std::wstring> excluded;
 };
@@ -257,6 +268,47 @@ DateRule ParseDate(std::wstring_view value, bool closed, bool scheduled, const s
     return rule;
 }
 
+std::optional<int> LevelNumber(std::wstring_view value) {
+    value = text::Trim(value);
+    if (value.empty()) return std::nullopt;
+    int number = 0;
+    for (const auto character : value) {
+        if (character < L'0' || character > L'9') return std::nullopt;
+        number = number * 10 + (character - L'0');
+        if (number > 99) return std::nullopt;
+    }
+    return number;
+}
+
+LevelRule ParseLevel(std::wstring_view value) {
+    const auto nothing = LevelRule{1, 0};
+    const auto range = value.find(L"..");
+    if (range != value.npos) {
+        const auto first = LevelNumber(value.substr(0, range));
+        const auto second = LevelNumber(value.substr(range + 2));
+        return first && second ? LevelRule{*first, *second} : nothing;
+    }
+    bool from = false;
+    bool until = false;
+    bool strict = false;
+    if (value.starts_with(L">=")) { from = true; value.remove_prefix(2); }
+    else if (value.starts_with(L"<=")) { until = true; value.remove_prefix(2); }
+    else if (value.starts_with(L">")) { from = true; strict = true; value.remove_prefix(1); }
+    else if (value.starts_with(L"<")) { until = true; strict = true; value.remove_prefix(1); }
+    const auto number = LevelNumber(value);
+    if (!number) return nothing;
+    if (from) return LevelRule{*number + strict, 12};
+    if (until) return LevelRule{1, *number - strict};
+    return LevelRule{*number, *number};
+}
+
+// The title a parent: or under: filter asks for. "none" asks for an entry with no
+// headline above it.
+std::wstring WantedTitle(std::wstring_view value) {
+    const auto wanted = text::Trim(value);
+    return text::EqualFolded(wanted, L"none") ? std::wstring{} : std::wstring(wanted);
+}
+
 void AddField(Query& query, std::wstring_view key, std::wstring_view value, const std::wstring& today) {
     if (text::EqualFolded(key, L"status") && !value.empty()) query.status.emplace_back(value);
     else if (text::EqualFolded(key, L"priority") && !value.empty()) query.priority = value.front();
@@ -277,7 +329,10 @@ void AddField(Query& query, std::wstring_view key, std::wstring_view value, cons
                text::EqualFolded(key, L"closed")) {
         query.dates.push_back(ParseDate(value, text::EqualFolded(key, L"closed"),
                                        text::EqualFolded(key, L"scheduled"), today));
-    } else query.groups.push_back({std::wstring(key) + L":" + std::wstring(value)});
+    } else if (text::EqualFolded(key, L"level")) query.levels.push_back(ParseLevel(value));
+    else if (text::EqualFolded(key, L"parent")) query.parents.push_back(WantedTitle(value));
+    else if (text::EqualFolded(key, L"under")) query.ancestors.push_back(WantedTitle(value));
+    else query.groups.push_back({std::wstring(key) + L":" + std::wstring(value)});
 }
 
 Query ParseQuery(std::wstring_view filter) {
@@ -379,6 +434,20 @@ bool MatchesQuery(const Item& item, const Query& query) {
     if (std::any_of(query.excluded.begin(), query.excluded.end(), [&](const auto& word) {
             return text::ContainsFolded(item.title, word);
         })) return false;
+    if (std::any_of(query.levels.begin(), query.levels.end(), [&](const auto& rule) {
+            return item.level < rule.low || item.level > rule.high;
+        })) return false;
+    // The first ancestor is the parent. An empty title asks for an entry with no headline above it.
+    const auto parent = item.ancestors.empty() ? std::wstring_view{} : std::wstring_view(item.ancestors.front());
+    if (std::any_of(query.parents.begin(), query.parents.end(), [&](const auto& wanted) {
+            return wanted.empty() ? !item.ancestors.empty() : !text::ContainsFolded(parent, wanted);
+        })) return false;
+    if (std::any_of(query.ancestors.begin(), query.ancestors.end(), [&](const auto& wanted) {
+            return wanted.empty() ? !item.ancestors.empty()
+                : std::none_of(item.ancestors.begin(), item.ancestors.end(), [&](const auto& title) {
+                      return text::ContainsFolded(title, wanted);
+                  });
+        })) return false;
     return std::all_of(query.groups.begin(), query.groups.end(), [&](const auto& choices) {
         return std::any_of(choices.begin(), choices.end(), [&](const auto& word) {
             return text::ContainsFolded(item.title, word) || text::EqualFolded(item.status, word);
@@ -413,8 +482,11 @@ void Finish(Draft& draft, std::vector<Item>& items, bool&, const Query& query) {
     items.push_back(std::move(draft.item));
 }
 
+std::wstring PlainTitle(std::wstring_view trimmed);
+
 void ParseLine(std::wstring_view line, Draft& draft, std::vector<Item>& items, bool& limited,
-               const Query& query, const std::wstring& today, const Item& origin, std::uint32_t lineNumber) {
+               const Query& query, const std::wstring& today, const Item& origin, std::uint32_t lineNumber,
+               std::vector<Headline>& open, bool plainHeadlines) {
     if (!line.empty() && line.back() == L'\r') line.remove_suffix(1);
     const auto trimmed = text::Trim(line);
     if (trimmed.empty()) return;
@@ -432,9 +504,16 @@ void ParseLine(std::wstring_view line, Draft& draft, std::vector<Item>& items, b
         (stars == trimmed.size() || trimmed[stars] == L' ');
     const bool checkbox = !headline && trimmed.starts_with(L"- [") && trimmed.size() >= 5 && trimmed[4] == L']';
     if (!headline && !checkbox) return;
+    // A headline closes every one above it that is not shallower.
+    if (headline) {
+        while (!open.empty() && open.back().level >= static_cast<int>(stars)) open.pop_back();
+    }
     Finish(draft, items, limited, query);
     Item item = origin;
     item.anchor = AnchorOf(0, lineNumber);
+    item.level = headline ? static_cast<int>(stars) : (open.empty() ? 1 : std::min(open.back().level + 1, 12));
+    item.ancestors.reserve(open.size());
+    for (auto heading = open.rbegin(); heading != open.rend(); ++heading) item.ancestors.push_back(heading->title);
     auto body = trimmed;
     if (checkbox) {
         const bool done = trimmed[3] == L'x' || trimmed[3] == L'X';
@@ -455,7 +534,13 @@ void ParseLine(std::wstring_view line, Draft& draft, std::vector<Item>& items, b
             known = true;
             break;
         }
-        if (!known) return;
+        if (!known) {
+            if (!plainHeadlines) {
+                open.push_back({item.level, PlainTitle(trimmed), 0});
+                return;
+            }
+            item.plain = true;
+        }
         if (body.starts_with(L"[#") && body.size() > 4 && body[3] == L']' && body[4] == L' ') {
             item.priority = body[2];
             body = text::Trim(body.substr(4));
@@ -463,13 +548,15 @@ void ParseLine(std::wstring_view line, Draft& draft, std::vector<Item>& items, b
         TakeTags(body, item.tags);
     }
     item.title = std::wstring(body);
+    // The plain title, as the parent list shows it.
+    if (headline) open.push_back({item.level, item.title, 0});
     draft.item = std::move(item);
     draft.item.anchor = AnchorOf(0, lineNumber);
     draft.active = !draft.item.title.empty();
 }
 
 void ReadFile(const std::filesystem::path& file, std::uint32_t fileId, std::vector<Item>& items, bool& limited,
-              const Query& query, const std::wstring& today) {
+              const Query& query, const std::wstring& today, bool plainHeadlines) {
     const auto text = ReadText(file);
     if (!text) {
         limited = true;
@@ -479,12 +566,13 @@ void ReadFile(const std::filesystem::path& file, std::uint32_t fileId, std::vect
     origin.file = file.filename().wstring();
     origin.path = file;
     Draft draft;
+    std::vector<Headline> open;
     std::uint32_t lineNumber = 0;
     for (std::size_t line = 0; line <= text->size();) {
         const auto end = text->find(L'\n', line);
         ++lineNumber;
         ParseLine(text->substr(line, end == text->npos ? text->npos : end - line),
-                  draft, items, limited, query, today, origin, lineNumber);
+                  draft, items, limited, query, today, origin, lineNumber, open, plainHeadlines);
         if (draft.active && static_cast<std::uint32_t>(draft.item.anchor) == lineNumber)
             draft.item.anchor = AnchorOf(fileId, lineNumber);
         if (end == text->npos) break;
@@ -499,7 +587,7 @@ bool Skipped(const std::filesystem::path& directory) {
 }
 
 void Walk(const std::filesystem::path& directory, int depth, std::vector<Item>& items, bool& limited,
-          std::size_t& files, const Query& query, const std::wstring& today) {
+          std::size_t& files, const Query& query, const std::wstring& today, bool plainHeadlines) {
     if (depth > maxDepth) {
         limited = true;
         return;
@@ -510,7 +598,7 @@ void Walk(const std::filesystem::path& directory, int depth, std::vector<Item>& 
     while (!error && item != end) {
         error.clear();
         if (!item->is_symlink(error) && !error && item->is_directory(error) && !error && !Skipped(item->path())) {
-            Walk(item->path(), depth + 1, items, limited, files, query, today);
+            Walk(item->path(), depth + 1, items, limited, files, query, today, plainHeadlines);
         } else if (!error && item->is_regular_file(error) && !error) {
             auto extension = item->path().extension().wstring();
             for (auto& character : extension) character = static_cast<wchar_t>(towlower(character));
@@ -519,13 +607,53 @@ void Walk(const std::filesystem::path& directory, int depth, std::vector<Item>& 
                 if (std::filesystem::file_size(item->path(), sizeError) > maxBytes || sizeError) limited = true;
                 else {
                     ++files;
-                    ReadFile(item->path(), static_cast<std::uint32_t>(files), items, limited, query, today);
+                    ReadFile(item->path(), static_cast<std::uint32_t>(files), items, limited, query, today, plainHeadlines);
                 }
             }
         }
         item.increment(error);
     }
     if (error) limited = true;
+}
+
+std::wstring PlainTitle(std::wstring_view trimmed) {
+    const auto stars = trimmed.find_first_not_of(L'*');
+    if (stars == trimmed.npos || stars == 0 || stars > 12) return {};
+    if (stars < trimmed.size() && trimmed[stars] != L' ') return {};
+    auto body = text::Trim(trimmed.substr(stars));
+    constexpr std::array keywords{L"TODO", L"NEXT", L"DONE", L"CNCL"};
+    for (const auto* keyword : keywords) {
+        const auto length = std::char_traits<wchar_t>::length(keyword);
+        if (body.size() <= length || !body.starts_with(keyword) || body[length] != L' ') continue;
+        body = text::Trim(body.substr(length + 1));
+        break;
+    }
+    if (body.starts_with(L"[#") && body.size() > 4 && body[3] == L']' && (body.size() == 4 || body[4] == L' '))
+        body = text::Trim(body.substr(std::min<std::size_t>(body.size(), 4)));
+    std::vector<std::wstring> tags;
+    TakeTags(body, tags);
+    return std::wstring(body);
+}
+
+std::wstring ShiftHeadlines(std::wstring_view block, std::wstring_view newline, int shift) {
+    if (!shift || newline.empty()) return std::wstring(block);
+    std::wstring shifted;
+    for (std::size_t offset = 0; offset < block.size();) {
+        const auto end = block.find(newline, offset);
+        const auto row = block.substr(offset, end == block.npos ? block.npos : end - offset);
+        const auto trimmed = text::Trim(row);
+        const auto stars = trimmed.find_first_not_of(L'*');
+        if (stars != trimmed.npos && stars > 0 && stars <= 12 &&
+            (stars == trimmed.size() || trimmed[stars] == L' ')) {
+            const int level = std::clamp(static_cast<int>(stars) + shift, 1, 12);
+            shifted.append(static_cast<std::size_t>(level), L'*');
+            shifted.append(trimmed.substr(stars));
+        } else shifted.append(row);
+        if (end == block.npos) break;
+        shifted.append(newline);
+        offset = end + newline.size();
+    }
+    return shifted;
 }
 }
 
@@ -548,8 +676,7 @@ bool Matches(const Item& item, std::wstring_view filter) {
     return Matcher(filter).Matches(item);
 }
 
-ReadResult ReadFolder(const std::filesystem::path& folder, std::wstring_view filter) {
-
+ReadResult ReadFolder(const std::filesystem::path& folder, std::wstring_view filter, bool plainHeadlines) {
     ReadResult result;
     std::error_code error;
     if (folder.empty() || !std::filesystem::is_directory(folder, error) || error) {
@@ -557,7 +684,7 @@ ReadResult ReadFolder(const std::filesystem::path& folder, std::wstring_view fil
         return result;
     }
     std::size_t files = 0;
-    Walk(folder, 0, result.items, result.limited, files, ParseQuery(filter), Today());
+    Walk(folder, 0, result.items, result.limited, files, ParseQuery(filter), Today(), plainHeadlines);
     return result;
 }
 
@@ -612,16 +739,33 @@ bool RememberTrash(const std::filesystem::path& folder, const std::filesystem::p
     return WriteText(trash, existing);
 }
 
-std::wstring Headline(int level, const Edit& edit, std::wstring_view newline) {
+std::wstring NormalizeBody(std::wstring body) {
+    for (std::size_t at = 0; (at = body.find(L'\n', at)) != body.npos; ++at) {
+        if (at == 0 || body[at - 1] != L'\r') {
+            body.insert(at, 1, L'\r');
+            ++at;
+        }
+    }
+    while (body.ends_with(L'\r') || body.ends_with(L'\n')) body.pop_back();
+    return body;
+}
+
+std::wstring FormatHeadline(int level, const Edit& edit, std::wstring_view newline) {
     std::wstring line(static_cast<std::size_t>(std::clamp(level, 1, 12)), L'*');
     line += L' ';
-    line += edit.status.empty() ? L"TODO" : edit.status;
-    if (edit.priority >= L'A' && edit.priority <= L'H') {
-        line += L" [#";
+    if (!edit.plain) {
+        line += edit.status.empty() ? L"TODO" : edit.status;
+        if (edit.priority >= L'A' && edit.priority <= L'H') {
+            line += L" [#";
+            line += edit.priority;
+            line += L']';
+        }
+        line += L' ';
+    } else if (edit.priority >= L'A' && edit.priority <= L'H') {
+        line += L"[#";
         line += edit.priority;
-        line += L']';
+        line += L"] ";
     }
-    line += L' ';
     line += edit.title;
     if (!edit.tags.empty()) {
         line += L" :";
@@ -657,7 +801,7 @@ Result Add(const std::filesystem::path& folder, const std::filesystem::path& fil
             Edit edit;
             edit.title = std::wstring(row);
             edit.status = L"TODO";
-            block += Headline(1, edit, newline);
+            block += FormatHeadline(1, edit, newline);
         }
         if (end == lines.npos) break;
         offset = end + 1;
@@ -690,17 +834,10 @@ Result Update(const std::filesystem::path& folder, std::uint64_t anchor, const E
         next += text->substr(located->body);
     } else {
         Edit written = edit;
-        if (written.status.empty()) written.status = L"TODO";
-        next += Headline(located->level, written, located->newline);
+        if (written.status.empty() && !written.plain) written.status = L"TODO";
+        next += FormatHeadline(located->level, written, located->newline);
         if (written.body) {
-            std::wstring body = *written.body;
-            for (std::size_t at = 0; (at = body.find(L'\n', at)) != body.npos; ++at) {
-                if (at == 0 || body[at - 1] != L'\r') {
-                    body.insert(at, 1, L'\r');
-                    ++at;
-                }
-            }
-            while (body.ends_with(L'\r') || body.ends_with(L'\n')) body.pop_back();
+            const auto body = NormalizeBody(*written.body);
             if (!body.empty()) {
                 next += body;
                 next += located->newline;
@@ -722,6 +859,152 @@ std::optional<std::wstring> ReadBody(const std::filesystem::path& folder, std::u
     if (!located || located->checkbox) return std::nullopt;
     if (located->end <= located->entry) return std::wstring();
     return std::wstring(text->substr(located->entry, located->end - located->entry));
+}
+
+std::wstring ForEditor(std::wstring text) {
+    for (std::size_t at = 0; (at = text.find(L'\n', at)) != text.npos; ++at) {
+        if (at == 0 || text[at - 1] != L'\r') {
+            text.insert(at, 1, L'\r');
+            ++at;
+        }
+    }
+    while (text.ends_with(L'\n') || text.ends_with(L'\r')) text.pop_back();
+    return text;
+}
+
+std::optional<std::wstring> ReadEntry(const std::filesystem::path& folder, std::uint64_t anchor) {
+    const auto file = FindFile(folder, static_cast<std::uint32_t>(anchor >> 32));
+    if (!file) return std::nullopt;
+    const auto text = ReadText(*file);
+    if (!text) return std::nullopt;
+    const auto located = Locate(*text, anchor);
+    if (!located || located->checkbox) return std::nullopt;
+    if (located->end <= located->start) return std::wstring();
+    return ForEditor(std::wstring(text->substr(located->start, located->end - located->start)));
+}
+
+std::wstring TextBelowHeadline(std::wstring_view text) {
+    std::wstring flat;
+    flat.reserve(text.size());
+    for (const auto character : text) if (character != L'\r') flat.push_back(character);
+    std::size_t at = 0;
+    while (at < flat.size()) {
+        const auto end = flat.find(L'\n', at);
+        const auto row = text::Trim(std::wstring_view(flat).substr(at, end == flat.npos ? flat.npos : end - at));
+        if (!row.empty()) break;
+        if (end == flat.npos) return {};
+        at = end + 1;
+    }
+    if (at >= flat.size()) return {};
+    const auto firstEnd = flat.find(L'\n', at);
+    const auto first = text::Trim(std::wstring_view(flat).substr(at, firstEnd == flat.npos ? flat.npos : firstEnd - at));
+    const auto stars = first.find_first_not_of(L'*');
+    const bool headline = stars != first.npos && stars > 0 && stars <= 12 &&
+        (stars == first.size() || first[stars] == L' ');
+    if (!headline) return ForEditor(std::wstring(text));
+    std::size_t cursor = firstEnd == flat.npos ? flat.size() : firstEnd + 1;
+    while (cursor < flat.size()) {
+        const auto stop = flat.find(L'\n', cursor);
+        const auto row = text::Trim(std::wstring_view(flat).substr(cursor, stop == flat.npos ? flat.npos : stop - cursor));
+        if (row.starts_with(L"DEADLINE:") || row.starts_with(L"SCHEDULED:") || row.starts_with(L"CLOSED:")) {
+            cursor = stop == flat.npos ? flat.size() : stop + 1;
+            continue;
+        }
+        break;
+    }
+    return ForEditor(flat.substr(cursor));
+}
+
+std::vector<std::wstring> OrgFiles(const std::filesystem::path& folder) {
+    std::vector<std::wstring> files;
+    std::error_code error;
+    if (!folder.empty() && std::filesystem::is_directory(folder, error) && !error) {
+        for (std::filesystem::recursive_directory_iterator entry(folder,
+                 std::filesystem::directory_options::skip_permission_denied, error), end;
+             !error && entry != end; entry.increment(error)) {
+            if (!entry->is_regular_file(error) || error) continue;
+            auto extension = entry->path().extension().wstring();
+            for (auto& character : extension) character = static_cast<wchar_t>(towlower(character));
+            if (extension != L".org") continue;
+            error.clear();
+            const auto relative = std::filesystem::relative(entry->path(), folder, error);
+            if (error || relative.empty() || relative.is_absolute()) continue;
+            bool escapes = false;
+            for (const auto& part : relative) if (part == L"..") escapes = true;
+            if (!escapes) files.push_back(relative.wstring());
+        }
+    }
+    if (std::find(files.begin(), files.end(), L"inbox.org") == files.end()) files.emplace_back(L"inbox.org");
+    std::sort(files.begin(), files.end());
+    files.erase(std::unique(files.begin(), files.end()), files.end());
+    return files;
+}
+
+std::vector<Headline> Headlines(const std::filesystem::path& folder, const std::filesystem::path& file) {
+    std::vector<Headline> headlines;
+    if (!Inside(folder, file)) return headlines;
+    const auto text = ReadText(file);
+    if (!text) return headlines;
+    std::uint32_t lineNumber = 0;
+    for (std::size_t line = 0; line <= text->size();) {
+        const auto end = text->find(L'\n', line);
+        ++lineNumber;
+        auto row = std::wstring_view(*text).substr(line, end == text->npos ? text->npos : end - line);
+        if (row.ends_with(L'\r')) row.remove_suffix(1);
+        const auto trimmed = text::Trim(row);
+        const auto stars = trimmed.find_first_not_of(L'*');
+        const bool headline = stars != trimmed.npos && stars > 0 && stars <= 12 &&
+            (stars == trimmed.size() || trimmed[stars] == L' ');
+        if (headline) {
+            Headline item;
+            item.level = static_cast<int>(stars);
+            item.anchor = AnchorOf(0, lineNumber);
+            item.title = PlainTitle(trimmed);
+            if (!item.title.empty()) headlines.push_back(std::move(item));
+        }
+        if (end == text->npos) break;
+        line = end + 1;
+    }
+    return headlines;
+}
+
+Result AddEntry(const std::filesystem::path& folder, const std::filesystem::path& file,
+                const Edit& edit, std::uint64_t parent) {
+    if (!Inside(folder, file) || file.extension() != L".org") return Result::Rejected;
+    if (edit.title.empty() || edit.title.find_first_of(L"\r\n") != edit.title.npos) return Result::Rejected;
+    std::wstring text;
+    if (const auto stored = ReadText(file)) text = *stored;
+    else {
+        std::error_code error;
+        if (std::filesystem::exists(file, error)) return Result::Rejected;
+    }
+    Edit written = edit;
+    if (written.status.empty()) written.status = L"TODO";
+    if (parent) {
+        const auto located = Locate(text, parent);
+        if (!located || located->checkbox || located->level <= 0) return Result::Changed;
+        std::wstring block = FormatHeadline(std::clamp(located->level + 1, 1, 12), written, located->newline);
+        if (written.body) {
+            const auto body = NormalizeBody(*written.body);
+            if (!body.empty()) {
+                block += body;
+                block += located->newline;
+            }
+        }
+        text.insert(located->end, block);
+        return WriteText(file, text) ? Result::Ok : Result::WriteFailed;
+    }
+    const auto newline = text.empty() ? L"\n" : NewlineOf(text);
+    if (!text.empty() && !text.ends_with(L'\n')) text += newline;
+    text += FormatHeadline(1, written, newline);
+    if (written.body) {
+        const auto body = NormalizeBody(*written.body);
+        if (!body.empty()) {
+            text += body;
+            text += newline;
+        }
+    }
+    return WriteText(file, text) ? Result::Ok : Result::WriteFailed;
 }
 
 Result Remove(const std::filesystem::path& folder, std::uint64_t anchor) {
@@ -749,46 +1032,37 @@ Result Move(const std::filesystem::path& folder, std::uint64_t anchor, const Mov
     const auto source = Locate(*sourceText, anchor);
     if (!source) return Result::Changed;
     std::wstring block(std::wstring_view(*sourceText).substr(source->start, source->end - source->start));
-    if (target.asChild) {
-        const auto destinationText = ReadText(target.file);
-        if (!destinationText) return Result::Changed;
-        const auto parent = Locate(*destinationText, target.after);
-        if (!parent || parent->checkbox) return Result::Changed;
-        const auto shift = parent->level + 1 - source->level;
-        std::wstring shifted;
-        for (std::size_t offset = 0; offset < block.size();) {
-            const auto end = block.find(source->newline, offset);
-            auto row = std::wstring_view(block).substr(offset, end == block.npos ? block.npos : end - offset);
-            const auto trimmed = text::Trim(row);
-            const auto stars = trimmed.find_first_not_of(L'*');
-            if (stars != trimmed.npos && stars > 0 && stars <= 12 &&
-                (stars == trimmed.size() || trimmed[stars] == L' ')) {
-                const int level = std::clamp(static_cast<int>(stars) + shift, 1, 12);
-                shifted.append(static_cast<std::size_t>(level), L'*');
-                shifted += trimmed.substr(stars);
-            } else shifted += row;
-            if (end == block.npos) break;
-            shifted += source->newline;
-            offset = end + source->newline.size();
-        }
-        block = std::move(shifted);
+    const bool same = *sourceFile == target.file;
+    std::wstring destinationText = same ? *sourceText : L"";
+    if (!same) {
+        auto destination = ReadText(target.file);
+        if (!destination) return Result::Changed;
+        destinationText = std::move(*destination);
     }
-    if (*sourceFile == target.file) {
+    // Only a child placement changes stars. Appending to a file keeps the original levels.
+    int shift = 0;
+    std::size_t insertAt = destinationText.size();
+    if (target.after) {
+        const auto parent = Locate(destinationText, target.after);
+        if (!parent || (target.asChild && (parent->checkbox || parent->level <= 0))) return Result::Changed;
+        if (same && parent->start >= source->start && parent->start < source->end) return Result::Rejected;
+        insertAt = parent->end;
+        if (target.asChild) shift = parent->level + 1 - source->level;
+    } else if (target.asChild) return Result::Rejected;
+    block = ShiftHeadlines(block, source->newline, shift);
+    if (same) {
+        if (insertAt >= source->end) insertAt -= source->end - source->start;
+        else if (insertAt > source->start) return Result::Rejected;
         std::wstring next = sourceText->substr(0, source->start) + sourceText->substr(source->end);
-        const auto fresh = Locate(next, target.after);
-        if (!fresh) return Result::Changed;
-        next.insert(fresh->end, block);
+        if (insertAt > next.size()) insertAt = next.size();
+        next.insert(insertAt, block);
         return WriteText(*sourceFile, next) ? Result::Ok : Result::WriteFailed;
     }
-    auto destination = ReadText(target.file);
-    if (!destination) return Result::Changed;
-    const auto fresh = Locate(*destination, target.after);
-    if (target.after && !fresh) return Result::Changed;
-    const auto at = fresh ? fresh->end : destination->size();
-    destination->insert(at, block);
+    if (insertAt > destinationText.size()) insertAt = destinationText.size();
+    destinationText.insert(insertAt, block);
     const auto removed = sourceText->substr(0, source->start) + sourceText->substr(source->end);
     if (!WriteText(*sourceFile, removed)) return Result::WriteFailed;
-    if (!WriteText(target.file, *destination)) {
+    if (!WriteText(target.file, destinationText)) {
         WriteText(*sourceFile, *sourceText);
         return Result::WriteFailed;
     }

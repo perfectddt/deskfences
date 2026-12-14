@@ -20,7 +20,16 @@ struct Options {
     bool desktopMode = true;
     bool pinned = false;
     bool snap = true;
+    bool showIndex = true;
+    // 0–8 are the corners and edges. 9 is the dragged position, stored as thousandths of the work area.
+    unsigned indexAnchor = 1;
+    unsigned indexX = 500;
+    unsigned indexY = 80;
 };
+RECT PlaceIndicator(const RECT& work, SIZE size, unsigned anchor, unsigned xPermille, unsigned yPermille);
+void ShowIndicator(HINSTANCE instance, HMONITOR monitor, unsigned page, unsigned total,
+    Options& options, const std::filesystem::path& layoutFile, std::wstring text = {},
+    HWND anchorList = nullptr);
 Options Load(const std::filesystem::path& layoutFile);
 bool Save(const std::filesystem::path& layoutFile, const Options& options);
 struct Display { HMONITOR monitor; std::wstring name; std::uint64_t identity = 0; };
@@ -39,6 +48,7 @@ struct Editor {
     std::function<bool(HMONITOR,unsigned)> resize;
     std::function<void()> dissolve;
     HWND dialog = nullptr;
+    std::function<std::wstring(HMONITOR, unsigned)> moveIcons{};
 };
 void Open(HINSTANCE instance, HWND owner, Editor& editor);
 void SyncCurrentPage(Editor& editor, HMONITOR monitor);

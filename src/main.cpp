@@ -29,7 +29,9 @@
 #include "plugin_store.h"
 #include "todo_plugin_api.h"
 #include "desktop_pages.h"
+#include "icon_pages.h"
 #include "fence_files.h"
+#include "fence_shell.h"
 #include "organizer.h"
 #include "item_selection.h"
 #include "menu_style.h"
@@ -105,7 +107,7 @@ constexpr int compactId = 493;
 constexpr int settingsId = 605;
 constexpr int openFilesId = 606;
 constexpr int aboutId = 607;
-constexpr wchar_t appVersion[] = L"1.0.3";
+constexpr wchar_t appVersion[] = L"2.8";
 constexpr UINT firstMoveDisplayId = 3200;
 constexpr std::array gridSizes{0u, 24u, 40u, 64u, 96u};
 constexpr int firstTabDestinationId = 2000;
@@ -127,6 +129,8 @@ constexpr UINT fadeRecheck = WM_APP + 8;
 constexpr UINT pointerRecheck = WM_APP + 9;
 constexpr UINT backdropReady = WM_APP + 10;
 constexpr UINT switchDesktopPage = WM_APP + 11;
+constexpr UINT arrangeDesktopIcons = WM_APP + 13;
+constexpr UINT iconDragNotice = WM_APP + 19;
 constexpr UINT managedFilesChanged = WM_APP + 12;
 constexpr UINT_PTR managedFilesTimer = 9;
 constexpr UINT_PTR desktopIconsTimer = 10;
@@ -142,6 +146,16 @@ constexpr UINT_PTR trayRetryTimer = 6;
 constexpr UINT_PTR snapshotDailyTimer = 15;
 constexpr UINT_PTR snapshotChangeTimer = 16;
 constexpr UINT_PTR showDesktopTimer = 17;
+constexpr UINT_PTR iconPlaceTimer = 18;
+constexpr UINT_PTR iconDragSettleTimer = 21;
+constexpr UINT_PTR iconParkTimer = 22;
+// How often the parked icons are looked at. A desktop refresh brings them back, and
+// they should not stay for long.
+constexpr UINT iconParkPoll = 500;
+constexpr int iconDragArm = 1;
+constexpr int iconDragNext = 2;
+constexpr int iconDragPrev = 3;
+constexpr int iconDragDrop = 4;
 constexpr UINT trayIconId = 1;
 constexpr wchar_t fenceClass[] = L"DeskFences.Prototype";
 constexpr wchar_t trayClass[] = L"DeskFences.Tray";
@@ -165,6 +179,11 @@ struct Fence {
     Application& app;
     HWND window = nullptr;
     HWND list = nullptr;
+    HWND iconBackdrop = nullptr;
+    IExplorerBrowser* folderBrowser = nullptr;
+    std::wstring shownFolder;
+    RECT iconAnchor{};
+    bool useDesktopIcons = false;
     HWND more = nullptr;
     HWND addButton = nullptr;
     HWND hotHeaderButton = nullptr;
@@ -269,11 +288,15 @@ struct Fence {
     bool ownMenu = false;
     bool sizingFrame = false;
     bool holdingDesktop = false;
+    bool closing = false;
     RECT moveOrigin{};
     POINT moveGrab{};
     bool moveSnappedX = false;
     bool moveSnappedY = false;
     bool movingTitle = false;
+    // Nonzero while a desktop-hosted fence is dragging itself. The system move
+    // loop activates the window, which raises the icon view and cancels the move.
+    WPARAM desktopSizeHit = 0;
     HWND mergeTarget = nullptr;
     std::wstring mergeHint;
 };
@@ -283,6 +306,11 @@ bool TodoFence(const Fence& fence) {
 }
 
 struct DesktopVisibility;
+
+struct CarriedIcon {
+    std::wstring id;
+    POINT origin{};
+};
 
 struct Application {
     HINSTANCE instance = nullptr;
@@ -310,6 +338,7 @@ struct Application {
     HWINEVENTHOOK foregroundHook = nullptr;
     HWINEVENTHOOK minimizeHook = nullptr;
     HWINEVENTHOOK cloakHook = nullptr;
+    HWINEVENTHOOK showHook = nullptr;
     IAppVisibility* appVisibility = nullptr;
     DWORD appVisibilityCookie = 0;
     DesktopVisibility* visibilitySink = nullptr;
@@ -327,6 +356,8 @@ struct Application {
     bool nextPageRegistered = false;
     pages::Options pageOptions;
     pages::Editor* pageEditor = nullptr;
+    std::vector<iconpages::Assignment> iconPages;
+    bool iconPagesSeeded = false;
     HHOOK pageMouseHook = nullptr;
     HHOOK pageKeyboardHook = nullptr;
     POINT pageDragStart{};
@@ -334,7 +365,34 @@ struct Application {
     bool pageLeftHeld = false;
     bool pageRightHeld = false;
     bool pageChordUsed = false;
+    // Set when a button-down was eaten by the page chord. Only that button's up
+    // may be eaten too. The other down already reached Windows; eating its up
+    // leaves the button logically held until Ctrl+Alt+Del resets input.
+    bool pageSwallowLeftUp = false;
+    bool pageSwallowRightUp = false;
     HMONITOR pageDragMonitor = nullptr;
+    bool pageIconDrag = false;
+    bool pageEdgeLatched = false;
+    bool pageIconCarried = false;
+    bool pageIconDropPending = false;
+    POINT pageIconDragStart{};
+    // Where the button was let go, as the hook saw it. The cursor can be gone by the time
+    // the drop is handled.
+    POINT pageIconDropAt{};
+    std::vector<CarriedIcon> pageCarried;
+    // Icons picked on the page that was just left. Parking them drops the shell's selection,
+    // and “把选中的图标移到这里” still means them.
+    std::vector<iconpages::LiveIcon> pageSelection;
+    std::vector<iconpages::Move> pageIconSettle;
+    int pageIconSettleLeft = 0;
+    // Icons the last arrange found on a page that is not showing.
+    std::vector<std::wstring> pageIconsParked;
+    // Every icon on the desktop as the last arrange read it, and when that was.
+    int pageIconTotal = 0;
+    ULONGLONG pageIconArrangedAt = 0;
+    ULONGLONG pageIconShortSince = 0;
+    int pageIconRepairs = 0;
+    bool iconSnapHeld = false;
     bool snapshotsOpen = false;
     bool appearanceOpen = false;
     bool settingsOpen = false;
@@ -508,7 +566,7 @@ void RecordFencePlacement(Fence& fence) {
     }
 }
 
-void SharePlacement(Fence& source, bool record = true) {
+void SharePlacement(Fence& source, bool record) {
     if (record) RecordFencePlacement(source);
     if (source.tabGroup) {
         for (const auto& member : source.app.fences) {
@@ -532,14 +590,20 @@ void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, D
     PostMessageW(desktopSignalWindow, desktopSync, 0, 0);
 }
 
-void CALLBACK DesktopKept(HWINEVENTHOOK, DWORD, HWND window, LONG object, LONG, DWORD, DWORD) {
+void CALLBACK DesktopKept(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG, DWORD, DWORD) {
     if (!desktopSignalWindow || !window || object != OBJID_WINDOW) return;
+    auto* app = reinterpret_cast<Application*>(GetWindowLongPtrW(desktopSignalWindow, GWLP_USERDATA));
     wchar_t name[64]{};
-    if (!GetClassNameW(window, name, 64) || lstrcmpW(name, fenceClass) != 0) return;
-    if (auto* app = reinterpret_cast<Application*>(GetWindowLongPtrW(desktopSignalWindow, GWLP_USERDATA))) {
-        WatchShowDesktop(*app);
+    if (GetClassNameW(window, name, 64) && lstrcmpW(name, fenceClass) == 0) {
+        if (app) WatchShowDesktop(*app);
+        PostMessageW(desktopSignalWindow, desktopSync, 0, 0);
+        return;
     }
-    PostMessageW(desktopSignalWindow, desktopSync, 0, 0);
+    // Show Desktop hides windows without minimizing or cloaking them. The desktop view
+    // staying visible is the reliable signal that the fences should still be showing.
+    if (!app || !app->desktopMode || event != EVENT_OBJECT_SHOW) return;
+    if (!lstrcmpW(name, L"SHELLDLL_DefView") || !lstrcmpW(name, L"Progman") || !lstrcmpW(name, L"WorkerW"))
+        WatchShowDesktop(*app);
 }
 
 bool KeepFenceVisible(const Fence& fence) {
@@ -553,18 +617,47 @@ bool FenceIsCloaked(HWND window) {
 }
 
 void PositionFence(Fence& fence, RECT bounds, bool redraw);
+void UpdateFade(Fence& fence, bool immediate = false, bool hover = false);
+void PreviewMerge(Fence& fence, const Fence* target);
+Fence* MergeTargetAtCursor(Fence& source);
+void GroupWith(Fence& source, Fence& destination);
+void SharePlacement(Fence& source, bool record = true);
+void UpdateBackdrop(Fence& fence, bool refresh = false);
+bool SaveChanges(Fence& fence);
 
 void ShowFenceAtDesktopDepth(Fence& fence);
 
+void PlaceFenceIcons(Fence& fence);
+
+void RefreshFenceFolder(Fence& fence);
+
+bool UsesDesktopIcons(const Fence& fence) {
+    return fence.useDesktopIcons && fence.portalRoot.empty() && fence.managedFolder.empty() && !TodoFence(fence);
+}
+
 bool FenceNeedsReveal(const Fence& fence) {
-    return IsIconic(fence.window) || !IsWindowVisible(fence.window) || FenceIsCloaked(fence.window) ||
-        desktop::CoveredByDesktop(fence.app.desktopHost, fence.window);
+    if (IsIconic(fence.window) || !IsWindowVisible(fence.window) || FenceIsCloaked(fence.window))
+        return true;
+    if (desktop::HostedOnDesktop(fence.window))
+        return desktop::CoveredOnDesktop(fence.window) || GetParent(fence.window) != desktop::DesktopSurface();
+    return desktop::CoveredByDesktop(fence.app.desktopHost, fence.window);
 }
 
 void SyncDesktop(Application& app, bool rediscover = false) {
     if (app.desktopMode) {
         if (const HWND host = desktop::FindHost()) app.desktopHost = host;
         else if (rediscover) app.desktopHost = nullptr;
+        // Show Desktop removes top-level windows. The icon view stays, so live there.
+        for (const auto& fence : app.fences) {
+            if (KeepFenceVisible(*fence)) desktop::AttachToDesktop(fence->window);
+            else desktop::DetachFromDesktop(fence->window);
+            appearance::ApplyOpacity(fence->window, fence->fade.current);
+        }
+    } else {
+        for (const auto& fence : app.fences) {
+            desktop::DetachFromDesktop(fence->window);
+            appearance::ApplyOpacity(fence->window, fence->fade.current);
+        }
     }
     const bool active = app.desktopMode;
     std::array<HWND, layout::maxFences> windows{};
@@ -588,14 +681,13 @@ void SyncDesktop(Application& app, bool rediscover = false) {
     if (active && !app.peeking && !app.fencesHidden && app.autoArrangeKnown) {
         desktop::SetIconAutoArrange(app.autoArrange);
     }
-    if (active && !app.peeking && !app.fencesHidden && !app.settingsOpen && !app.appearanceOpen &&
-        !app.snapshotsOpen && !app.pluginsOpen && !app.peekSettingsOpen && !app.desktopPickerOpen && !app.movingFiles) {
+    if (active && !app.peeking && !app.fencesHidden) {
         POINT cursor{};
         const HWND hit = GetCursorPos(&cursor) ? WindowFromPoint(cursor) : nullptr;
         const HWND hover = hit ? GetAncestor(hit, GA_ROOT) : nullptr;
         const bool hovering = hover &&
             std::find(windows.begin(), windows.begin() + count, hover) != windows.begin() + count;
-        if (app.pinned) {
+        if (app.pinned && !desktop::HostedOnDesktop(windows[0])) {
             HWND above = HWND_TOPMOST;
             if (hovering) {
                 SetWindowPos(hover, HWND_TOPMOST, 0, 0, 0, 0,
@@ -639,7 +731,9 @@ void ShowFenceAtDesktopDepth(Fence& fence) {
         const BOOL shown = FALSE;
         DwmSetWindowAttribute(fence.window, DWMWA_CLOAK, &shown, sizeof(shown));
     }
-    if (fence.app.pinned || fence.app.peeking) {
+    if (!desktop::HostedOnDesktop(fence.window)) desktop::AttachToDesktop(fence.window);
+    appearance::ApplyOpacity(fence.window, fence.fade.current);
+    if ((fence.app.pinned || fence.app.peeking) && !GetParent(fence.window)) {
         SetWindowPos(fence.window, HWND_TOPMOST, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
     } else {
@@ -647,6 +741,7 @@ void ShowFenceAtDesktopDepth(Fence& fence) {
         desktop::PlaceAboveHost(fence.app.desktopHost, std::span<const HWND>(&window, 1), false);
     }
     fence.holdingDesktop = false;
+    if (UsesDesktopIcons(fence)) PlaceFenceIcons(fence);
 }
 
 void ToggleDesktopMode(Application& app, HWND focus = nullptr) {
@@ -776,6 +871,7 @@ void WarmItemIcons(Fence& fence);
 int RowHeight(const Fence& fence);
 void EnsureTodoView(Fence& fence);
 void ReleaseTodoPlugins(Application& app);
+void UnloadTodoPlugins(Application& app);
 void CreateFenceFromTray(Application& app, HMONITOR monitor, bool todo = false);
 void LoadTodoPlugin(Fence& fence);
 bool PointerInsideRollup(const Fence& fence, POINT screen);
@@ -824,6 +920,19 @@ void StopRollupAnimation(Fence& fence) {
     fence.rollupAnimating = false;
 }
 
+void RepaintDesktopArea(HWND parent, const RECT& screen);
+
+void RepaintVacatedStrip(HWND window, const RECT& before) {
+    const HWND parent = GetParent(window);
+    RECT after{};
+    if (!parent || !GetWindowRect(window, &after)) return;
+    if (after.bottom - after.top >= before.bottom - before.top) return;
+    RECT hole = before;
+    if (after.top > before.top) hole.bottom = after.top;
+    else hole.top = after.bottom;
+    if (hole.bottom > hole.top && hole.right > hole.left) RepaintDesktopArea(parent, hole);
+}
+
 void AnimateRollup(Fence& fence, bool expand) {
     RECT current{};
     GetWindowRect(fence.window, &current);
@@ -858,8 +967,8 @@ void AnimateRollup(Fence& fence, bool expand) {
     const int width = bounds.right - bounds.left;
     const int top = fence.appearance.headerAtBottom ? bounds.bottom - fence.rollupHeight : bounds.top;
     fence.quietResize = true;
-    SetWindowPos(fence.window, nullptr, bounds.left, top, width, fence.rollupHeight,
-        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW);
+    desktop::MoveOnScreen(fence.window, bounds.left, top, width, fence.rollupHeight,
+        SWP_NOACTIVATE | SWP_NOREDRAW);
     fence.quietResize = false;
     ResizeFenceChildren(fence, false);
     if (expand) {
@@ -910,9 +1019,12 @@ void AdvanceRollup(Fence& fence) {
         const int finalTop = fence.appearance.headerAtBottom
             ? finalBounds.bottom - fence.rollupHeight : finalBounds.top;
         fence.quietResize = true;
-        SetWindowPos(fence.window, nullptr, finalBounds.left, finalTop,
+        RECT covered{};
+        GetWindowRect(fence.window, &covered);
+        desktop::MoveOnScreen(fence.window, finalBounds.left, finalTop,
             finalBounds.right - finalBounds.left, fence.rollupHeight,
-            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW);
+            SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW);
+        RepaintVacatedStrip(fence.window, covered);
         fence.quietResize = false;
         ResizeFenceChildren(fence, false);
         if (!Collapsed(fence) && !fence.appearance.hideItems) EnsureTodoView(fence);
@@ -937,8 +1049,9 @@ void AdvanceRollup(Fence& fence) {
     fence.quietResize = true;
     // Keep the pixels already drawn. Discarding them repaints the first icon row
     // on every growth step, and the solid fill shows through before the wallpaper.
-    SetWindowPos(fence.window, nullptr, bounds.left, top, width, height,
-        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW);
+    desktop::MoveOnScreen(fence.window, bounds.left, top, width, height,
+        SWP_NOACTIVATE | SWP_NOREDRAW);
+    RepaintVacatedStrip(fence.window, current);
     fence.quietResize = false;
     const int grown = fence.appearance.headerAtBottom
         ? std::max(0, static_cast<int>(current.top) - top)
@@ -1033,7 +1146,7 @@ void UpdateFrostTexture(Fence& fence) {
     }
 }
 
-void UpdateBackdrop(Fence& fence, bool refresh = false) {
+void UpdateBackdrop(Fence& fence, bool refresh) {
     const HMONITOR monitor = fence.useWallpaper ? MonitorFromWindow(fence.window, MONITOR_DEFAULTTONEAREST) : nullptr;
     if (!refresh && fence.frostMonitor == monitor) return;
     fence.frostMonitor = monitor;
@@ -1317,7 +1430,9 @@ void PaintFenceTabs(const Fence& fence, HDC dc) {
 
 LRESULT FenceHitTest(const Fence& fence, LPARAM location) {
     POINT point{GET_X_LPARAM(location), GET_Y_LPARAM(location)};
-    ScreenToClient(fence.window, &point);
+    // A desktop child receives its parent's client coordinates, not screen coordinates.
+    if (!GetParent(fence.window)) ScreenToClient(fence.window, &point);
+    else MapWindowPoints(GetParent(fence.window), fence.window, &point, 1);
     RECT area{};
     GetClientRect(fence.window, &area);
     if (fence.appearance.locked) return HTCLIENT;
@@ -1433,7 +1548,7 @@ void TransitionFade(Fence& fence, std::uint32_t target, bool immediate = false) 
     }
 }
 
-void UpdateFade(Fence& fence, bool immediate = false, bool hover = false) {
+void UpdateFade(Fence& fence, bool immediate, bool hover) {
     if (!fence.appearance.fadeWhenIdle) return;
     auto& fade = fence.fade;
     if (!FadeVisible(fence)) {
@@ -1695,7 +1810,7 @@ std::optional<LRESULT> GridMessage(Fence& fence, UINT message, WPARAM wParam, LP
         int column = 0;
         while (column + 1 < grid.columns && x >= grid.Edge(column + 1)) ++column;
         const int index = (fence.firstGridRow + y / grid.height) * grid.columns + column;
-        SetFocus(window);
+        if (!desktop::HostedOnDesktop(fence.window)) SetFocus(window);
         SendMessageW(window, LB_SETCURSEL, index < grid.items ? index : -1, 0);
         InvalidateRect(window, nullptr, FALSE);
         PostMessageW(fence.window, WM_COMMAND, MAKEWPARAM(listId,
@@ -1755,9 +1870,203 @@ std::optional<LRESULT> GridMessage(Fence& fence, UINT message, WPARAM wParam, LP
 void RenameFenceItem(Fence& fence);
 void DeleteFenceItems(Fence& fence);
 
+void DecodeMouseActivate(WPARAM wParam, LPARAM lParam, UINT& mouse, WPARAM& hit) {
+    mouse = 0;
+    hit = HTCLIENT;
+    const auto mouseMessage = [](UINT word) {
+        switch (word) {
+        case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK:
+        case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK:
+        case WM_MBUTTONDOWN:
+        case WM_NCLBUTTONDOWN: case WM_NCLBUTTONDBLCLK:
+        case WM_NCRBUTTONDOWN:
+            return true;
+        default:
+            return false;
+        }
+    };
+    const UINT words[]{static_cast<UINT>(LOWORD(lParam)), static_cast<UINT>(HIWORD(lParam))};
+    for (const UINT word : words) {
+        if (mouseMessage(word)) mouse = word;
+        else if (word <= HTHELP) hit = word;
+    }
+    if (wParam <= HTHELP) hit = wParam;
+}
+
+void StartDesktopMove(Fence& fence, HWND window, WPARAM hit) {
+    POINT cursor{};
+    if (!GetCursorPos(&cursor)) return;
+    fence.desktopSizeHit = hit;
+    fence.sizingFrame = true;
+    UpdateFade(fence);
+    GetWindowRect(window, &fence.moveOrigin);
+    fence.moveGrab = {cursor.x - fence.moveOrigin.left, cursor.y - fence.moveOrigin.top};
+    fence.moveSnappedX = fence.moveSnappedY = false;
+    fence.movingTitle = false;
+    PreviewMerge(fence, nullptr);
+    SetCapture(window);
+}
+
+void DragDesktopMove(Fence& fence, HWND window) {
+    if (!fence.desktopSizeHit) return;
+    POINT cursor{};
+    if (!GetCursorPos(&cursor)) return;
+    RECT bounds = fence.moveOrigin;
+    const LONG width = bounds.right - bounds.left;
+    const LONG height = bounds.bottom - bounds.top;
+    if (fence.desktopSizeHit == HTCAPTION) {
+        bounds.left = cursor.x - fence.moveGrab.x;
+        bounds.top = cursor.y - fence.moveGrab.y;
+        bounds.right = bounds.left + width;
+        bounds.bottom = bounds.top + height;
+        fence.movingTitle = true;
+    } else {
+        if (fence.desktopSizeHit == HTLEFT || fence.desktopSizeHit == HTTOPLEFT ||
+            fence.desktopSizeHit == HTBOTTOMLEFT) bounds.left = cursor.x;
+        if (fence.desktopSizeHit == HTRIGHT || fence.desktopSizeHit == HTTOPRIGHT ||
+            fence.desktopSizeHit == HTBOTTOMRIGHT) bounds.right = cursor.x;
+        if (fence.desktopSizeHit == HTTOP || fence.desktopSizeHit == HTTOPLEFT ||
+            fence.desktopSizeHit == HTTOPRIGHT) bounds.top = cursor.y;
+        if (fence.desktopSizeHit == HTBOTTOM || fence.desktopSizeHit == HTBOTTOMLEFT ||
+            fence.desktopSizeHit == HTBOTTOMRIGHT) bounds.bottom = cursor.y;
+        const int minimumWidth = ScaleForFence(fence, 195);
+        const int minimumHeight = Collapsed(fence) ? HeaderHeight(fence) : ScaleForFence(fence, 112);
+        if (bounds.right - bounds.left < minimumWidth) {
+            if (fence.desktopSizeHit == HTLEFT || fence.desktopSizeHit == HTTOPLEFT ||
+                fence.desktopSizeHit == HTBOTTOMLEFT) bounds.left = bounds.right - minimumWidth;
+            else bounds.right = bounds.left + minimumWidth;
+        }
+        if (bounds.bottom - bounds.top < minimumHeight) {
+            if (fence.desktopSizeHit == HTTOP || fence.desktopSizeHit == HTTOPLEFT ||
+                fence.desktopSizeHit == HTTOPRIGHT) bounds.top = bounds.bottom - minimumHeight;
+            else bounds.bottom = bounds.top + minimumHeight;
+        }
+    }
+    if (fence.desktopSizeHit == HTCAPTION && fence.app.snap && !(GetAsyncKeyState(VK_CONTROL) & 0x8000)) {
+        const int threshold = std::max(8, MulDiv(12, GetDpiForWindow(window), 96));
+        const int releaseX = fence.moveSnappedX ? threshold + 8 : threshold;
+        const int releaseY = fence.moveSnappedY ? threshold + 8 : threshold;
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        if (GetMonitorInfoW(MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST), &info)) {
+            LONG bestX = 0, bestY = 0;
+            int bestAbsX = releaseX + 1, bestAbsY = releaseY + 1;
+            const auto consider = [&](LONG delta, LONG& best, int& bestAbs, int release) {
+                const int magnitude = std::abs(static_cast<int>(delta));
+                if (magnitude <= release && magnitude < bestAbs) { bestAbs = magnitude; best = delta; }
+            };
+            const auto considerRect = [&](const RECT& target) {
+                consider(target.left - bounds.left, bestX, bestAbsX, releaseX);
+                consider(target.right - bounds.right, bestX, bestAbsX, releaseX);
+                consider(target.right - bounds.left, bestX, bestAbsX, releaseX);
+                consider(target.left - bounds.right, bestX, bestAbsX, releaseX);
+                consider(target.top - bounds.top, bestY, bestAbsY, releaseY);
+                consider(target.bottom - bounds.bottom, bestY, bestAbsY, releaseY);
+                consider(target.bottom - bounds.top, bestY, bestAbsY, releaseY);
+                consider(target.top - bounds.bottom, bestY, bestAbsY, releaseY);
+            };
+            considerRect(info.rcWork);
+            for (const auto& other : fence.app.fences) {
+                RECT otherBounds{};
+                if (other.get() != &fence && IsWindowVisible(other->window) &&
+                    GetWindowRect(other->window, &otherBounds)) considerRect(otherBounds);
+            }
+            fence.moveSnappedX = bestAbsX <= releaseX;
+            fence.moveSnappedY = bestAbsY <= releaseY;
+            if (fence.moveSnappedX) { bounds.left += bestX; bounds.right += bestX; }
+            if (fence.moveSnappedY) { bounds.top += bestY; bounds.bottom += bestY; }
+        } else {
+            fence.moveSnappedX = fence.moveSnappedY = false;
+        }
+    } else {
+        fence.moveSnappedX = fence.moveSnappedY = false;
+    }
+    if (fence.desktopSizeHit == HTCAPTION) PreviewMerge(fence, MergeTargetAtCursor(fence));
+    RECT previous{};
+    const bool hadPrevious = GetWindowRect(window, &previous) != FALSE;
+    PositionFence(fence, bounds, false);
+    // The desktop icon view does not erase a child after it moves. Repaint the hole
+    // left behind, or the previous fence stays painted on the wallpaper.
+    if (hadPrevious && !EqualRect(&previous, &bounds))
+        RepaintDesktopArea(GetParent(window), previous);
+}
+
+void FinishDesktopMove(Fence& fence, HWND window, bool cancel) {
+    if (!fence.desktopSizeHit) return;
+    fence.desktopSizeHit = 0;
+    fence.sizingFrame = false;
+    UpdateFade(fence);
+    if (GetCapture() == window) ReleaseCapture();
+    const bool movedByTitle = std::exchange(fence.movingTitle, false);
+    PreviewMerge(fence, nullptr);
+    RECT bounds{};
+    if (cancel || !GetWindowRect(window, &bounds)) {
+        PositionFence(fence, fence.preferredBounds);
+        return;
+    }
+    if (movedByTitle && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) &&
+        (GetAsyncKeyState(VK_RBUTTON) & 0x8000)) {
+        PositionFence(fence, fence.preferredBounds);
+        return;
+    }
+    if (movedByTitle && !EqualRect(&bounds, &fence.moveOrigin) &&
+        !(GetAsyncKeyState(VK_ESCAPE) & 0x8000)) {
+        if (auto* target = MergeTargetAtCursor(fence)) {
+            GroupWith(fence, *target);
+            return;
+        }
+    }
+    if (fence.rolledUp) {
+        bounds.right = bounds.left + (fence.preferredBounds.right - fence.preferredBounds.left);
+        bounds.bottom = bounds.top + (fence.preferredBounds.bottom - fence.preferredBounds.top);
+    }
+    const HMONITOR previous = FenceMonitor(fence);
+    fence.preferredBounds = bounds;
+    const HMONITOR current = FenceMonitor(fence);
+    if (current != previous) {
+        fence.desktopPage = ActivePage(fence.app, current);
+        std::erase(fence.mirroredPages, fence.desktopPage);
+    }
+    SharePlacement(fence);
+    PositionFence(fence, fence.preferredBounds);
+    SaveChanges(fence);
+    if (fence.useWallpaper) {
+        UpdateBackdrop(fence);
+        RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
+    }
+    if (desktop::HostedOnDesktop(window) && movedByTitle) {
+        RECT vacated = fence.moveOrigin;
+        UnionRect(&vacated, &vacated, &bounds);
+        RepaintDesktopArea(GetParent(window), vacated);
+    }
+}
+
+void PostClientClick(HWND window, UINT mouse) {
+    POINT cursor{};
+    if (!GetCursorPos(&cursor)) return;
+    ScreenToClient(window, &cursor);
+    const UINT deliver = mouse == WM_NCLBUTTONDOWN || mouse == WM_NCLBUTTONDBLCLK
+        ? (mouse == WM_NCLBUTTONDBLCLK ? WM_LBUTTONDBLCLK : WM_LBUTTONDOWN) : mouse;
+    const WPARAM buttons = deliver == WM_RBUTTONDOWN || deliver == WM_RBUTTONDBLCLK ? MK_RBUTTON : MK_LBUTTON;
+    PostMessageW(window, deliver, buttons, MAKELPARAM(cursor.x, cursor.y));
+}
+
 LRESULT CALLBACK FadeChild(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
                            UINT_PTR identifier, DWORD_PTR context) {
     auto& fence = *reinterpret_cast<Fence*>(context);
+    if (desktop::HostedOnDesktop(fence.window)) {
+        if (message == WM_MOUSEACTIVATE) {
+            // Eating the click keeps Explorer from starting a desktop selection on top of the fence.
+            // The click is posted back so the list still selects, opens, and scrolls.
+            UINT mouse = 0;
+            WPARAM hit = HTCLIENT;
+            DecodeMouseActivate(wParam, lParam, mouse, hit);
+            if (mouse) PostClientClick(window, mouse);
+            return MA_NOACTIVATEANDEAT;
+        }
+        if (message == WM_SETFOCUS && fence.app.tray)
+            PostMessageW(fence.app.tray, desktopSync, 0, 0);
+    }
     if (message == WM_MOUSEMOVE) FadeMouseMove(fence, window, false);
     if (message == WM_MOUSELEAVE) FadeMouseLeave(fence, window, false);
     if (window == fence.more || window == fence.addButton) {
@@ -2125,9 +2434,7 @@ HWND CreateItemView(Fence& fence) {
 
 void LoadTodoPlugin(Fence& fence) {
     if (!TodoFence(fence) || fence.todoPlugin || !plugins::TodoPluginAvailable(fence.app.layoutFile)) return;
-    wchar_t executable[MAX_PATH]{};
-    if (!GetModuleFileNameW(nullptr, executable, MAX_PATH)) return;
-    auto path = std::filesystem::path(executable).parent_path() / L"DeskFences.Todo.dll";
+    const auto path = plugins::TodoModulePath(fence.app.layoutFile);
     const auto module = LoadLibraryW(path.c_str());
     if (!module) return;
     using Load = const DeskFencesTodoPlugin* (*)();
@@ -2620,8 +2927,8 @@ void PositionFence(Fence& fence, RECT bounds, bool redraw) {
     const int full = std::max(1L, bounds.bottom - bounds.top);
     const int height = Collapsed(fence) ? HeaderHeight(fence) : full;
     const int top = fence.appearance.headerAtBottom && height < full ? bounds.bottom - height : bounds.top;
-    SetWindowPos(fence.window, nullptr, bounds.left, top, bounds.right - bounds.left,
-                 height, SWP_NOACTIVATE | SWP_NOZORDER | (redraw ? 0 : SWP_NOREDRAW));
+    desktop::MoveOnScreen(fence.window, bounds.left, top, bounds.right - bounds.left,
+                 height, SWP_NOACTIVATE | (redraw ? 0 : SWP_NOREDRAW));
 }
 
 HRGN CreateFenceShapeRegion(const Fence& fence, int width, int height) {
@@ -2708,6 +3015,84 @@ void EnsureTodoView(Fence& fence) {
     }
 }
 
+RECT ContentScreenRect(const Fence& fence) {
+    RECT area{};
+    GetClientRect(fence.window, &area);
+    const int header = HeaderHeight(fence);
+    const bool bottom = HeaderAnchoredBottom(fence);
+    const int inset = ScaleForFence(fence, 8);
+    const int headerTop = bottom ? std::max(0, static_cast<int>(area.bottom) - header) : 0;
+    const int top = bottom ? inset : header + inset;
+    const int contentBottom = bottom ? headerTop - inset : area.bottom - inset;
+    RECT content{inset, top, std::max<LONG>(inset, area.right - inset), std::max<LONG>(top, contentBottom)};
+    MapWindowPoints(fence.window, nullptr, reinterpret_cast<POINT*>(&content), 2);
+    return content;
+}
+
+void PlaceFenceIcons(Fence& fence) {
+    if (!UsesDesktopIcons(fence) || Collapsed(fence) || fence.appearance.hideItems ||
+        !IsWindowVisible(fence.window)) {
+        fence_shell::DestroyBackdrop(fence.iconBackdrop);
+        return;
+    }
+    const RECT content = ContentScreenRect(fence);
+    std::vector<std::wstring> paths;
+    const auto count = SendMessageW(fence.list, LB_GETCOUNT, 0, 0);
+    for (LRESULT index = 0; index < count; ++index) {
+        if (auto path = ReadItem(fence.list, index)) paths.push_back(std::move(*path));
+    }
+    fence_shell::MoveBackdrop(fence.iconBackdrop, content, fence.bodyColor);
+    const int missing = fence_shell::PlaceDesktopIcons(content, paths, fence.iconAnchor);
+    if (missing && fence.app.tray) SetTimer(fence.app.tray, iconPlaceTimer, 400, nullptr);
+}
+
+bool ItemsLiveIn(const Fence& fence, const std::filesystem::path& folder) {
+    if (folder.empty() || !fence.list) return false;
+    const auto count = SendMessageW(fence.list, LB_GETCOUNT, 0, 0);
+    if (count <= 0) return false;
+    const auto root = folder.lexically_normal().native();
+    for (LRESULT index = 0; index < count; ++index) {
+        const auto path = ReadItem(fence.list, index);
+        if (!path) return false;
+        const auto parent = std::filesystem::path(*path).parent_path().lexically_normal().native();
+        if (CompareStringOrdinal(parent.c_str(), -1, root.c_str(), -1, TRUE) != CSTR_EQUAL) return false;
+    }
+    return true;
+}
+
+void RefreshFenceFolder(Fence& fence) {
+    // A managed folder can be empty while the fence still lists desktop files. Only replace the
+    // icons when this view really is that folder; otherwise the white Explorer pane hides them.
+    const bool folder = !TodoFence(fence) &&
+        (!fence.portalRoot.empty() || ItemsLiveIn(fence, fence.managedFolder));
+    if (!folder || Collapsed(fence) || fence.appearance.hideItems || !IsWindowVisible(fence.window)) {
+        fence_shell::CloseFolder(fence.folderBrowser);
+        fence.shownFolder.clear();
+        if (fence.list && !TodoFence(fence)) ShowWindow(fence.list, SW_SHOWNA);
+        return;
+    }
+    const auto path = !fence.portalRoot.empty()
+        ? (fence.listing.folder.empty() ? fence.portalRoot : fence.listing.folder)
+        : fence.managedFolder;
+    RECT area{};
+    GetClientRect(fence.window, &area);
+    const int header = HeaderHeight(fence);
+    const bool bottom = HeaderAnchoredBottom(fence);
+    const int inset = ScaleForFence(fence, 8);
+    const int headerTop = bottom ? std::max(0, static_cast<int>(area.bottom) - header) : 0;
+    RECT content{inset, bottom ? inset : header + inset,
+        std::max<LONG>(inset, area.right - inset),
+        std::max<LONG>(inset, bottom ? headerTop - inset : area.bottom - inset)};
+    const int mode = fence.appearance.itemView == layout::ItemView::Details ? FVM_DETAILS :
+        fence.appearance.itemView == layout::ItemView::Tiles ? FVM_TILE :
+        fence.appearance.itemView == layout::ItemView::Content ? FVM_CONTENT :
+        fence.appearance.iconGrid ? FVM_ICON : FVM_LIST;
+    if (fence_shell::OpenFolder(fence.folderBrowser, fence.window, content, path,
+            fence.portalRoot.empty(), mode, IconPixels(fence), fence.shownFolder)) {
+        ShowWindow(fence.list, SW_HIDE);
+    }
+}
+
 void ResizeFenceChildren(Fence& fence, bool redraw) {
     RECT area{};
     GetClientRect(fence.window, &area);
@@ -2740,6 +3125,13 @@ void ResizeFenceChildren(Fence& fence, bool redraw) {
     }
     MoveWindow(fence.list, inset, strip, width,
                std::max(0, contentBottom - strip), redraw);
+    if (UsesDesktopIcons(fence) && !Collapsed(fence) && !fence.appearance.hideItems) {
+        ShowWindow(fence.list, SW_HIDE);
+        PlaceFenceIcons(fence);
+    } else {
+        fence_shell::DestroyBackdrop(fence.iconBackdrop);
+    }
+    if (!TodoFence(fence)) RefreshFenceFolder(fence);
     if (fence.todoPluginView) {
         ShowWindow(fence.list, SW_HIDE);
         if (fence.todoPlugin && fence.todoPlugin->resize)
@@ -2865,14 +3257,399 @@ void ReconcileTopology(Application& app) {
     SaveChanges(*app.fences.front());
 }
 
+void ApplyIconPages(Application& app);
+std::vector<std::wstring> FenceIconIds(const Application& app);
+bool SameIconId(std::wstring_view left, std::wstring_view right);
+void CarryHeldIcons(Application& app, HMONITOR monitor, std::uint32_t page) {
+    if (!app.pageIconDrag || app.pageCarried.empty()) return;
+    // Only the page under the held icons turns under them.
+    if (monitor != CursorMonitor()) return;
+    const auto display = DisplayIdentity(app, monitor);
+    if (!display) return;
+    std::vector<iconpages::LiveIcon> claim;
+    claim.reserve(app.pageCarried.size());
+    for (const auto& icon : app.pageCarried) claim.push_back({icon.id, icon.origin, true});
+    iconpages::Claim(app.iconPages, claim, FenceIconIds(app), display, page);
+    iconpages::Save(app.layoutFile, app.iconPages);
+    app.pageIconCarried = true;
+}
+
+void RememberIconSelection(Application& app) {
+    app.pageSelection.clear();
+    if (app.pageIconDrag || !app.pageOptions.enabled) return;
+    std::vector<iconpages::LiveIcon> live;
+    if (!iconpages::ReadLive(live)) return;
+    const auto fences = FenceIconIds(app);
+    for (auto& icon : live) {
+        if (!icon.selected || icon.id.empty()) continue;
+        if (std::none_of(fences.begin(), fences.end(),
+                [&](const std::wstring& id) { return SameIconId(id, icon.id); }))
+            app.pageSelection.push_back(std::move(icon));
+    }
+}
+
 void SelectDesktopPage(Application& app, HMONITOR monitor, std::uint32_t page) {
     if (!app.pageOptions.enabled || page >= PageCount(app,monitor) || (page != 0 && !CanSwitchPage(app))) {
         return;
     }
+    // Icons held in a drag go with the page however it is turned: the screen edge, a hotkey,
+    // the Alt keys, the wheel.
+    CarryHeldIcons(app, monitor, page);
+    RememberIconSelection(app);
     SetActivePage(app, monitor, page);
     if (app.pageEditor) pages::SyncCurrentPage(*app.pageEditor,monitor);
     if (app.pageOptions.reveal) app.fencesHidden = false;
     RefreshVisibleFences(app);
+    ApplyIconPages(app);
+    pages::ShowIndicator(app.instance,monitor,page,PageCount(app,monitor),app.pageOptions,app.layoutFile);
+}
+
+std::vector<std::wstring> FenceIconIds(const Application& app) {
+    std::vector<std::wstring> ids;
+    for (const auto& fence : app.fences) {
+        if (!UsesDesktopIcons(*fence)) continue;
+        const auto count = SendMessageW(fence->list, LB_GETCOUNT, 0, 0);
+        for (LRESULT index = 0; index < count; ++index) {
+            if (auto path = ReadItem(fence->list, index)) ids.push_back(std::move(*path));
+        }
+    }
+    return ids;
+}
+
+iconpages::Screen IconScreen() {
+    iconpages::Screen screen;
+    screen.area.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    screen.area.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    screen.area.right = screen.area.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    screen.area.bottom = screen.area.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    screen.park = {screen.area.left - 4000, screen.area.top - 4000};
+    return screen;
+}
+
+void ApplyIconPages(Application& app) {
+    if (!app.tray || (!app.pageOptions.enabled && app.iconPages.empty())) return;
+    PostMessageW(app.tray, arrangeDesktopIcons, 0, 0);
+}
+
+void HoldIconPositions(Application& app) {
+    const bool arranged = app.autoArrangeKnown ? app.autoArrange : desktop::IconAutoArrange();
+    if (arranged) {
+        app.autoArrange = false;
+        app.autoArrangeKnown = true;
+        desktop::SetIconAutoArrange(false);
+        desktop::SaveIconAutoArrange(app.layoutFile, false);
+    }
+    // Snap-to-grid stays on after auto-arrange is turned off, and it drags every parked
+    // icon back onto the first column. It stays off for as long as any icon is parked,
+    // not only while icons are being moved.
+    if (app.iconSnapHeld) {
+        // Explorer starting again, or the desktop's View menu, can have turned it back on.
+        if (desktop::IconSnap()) desktop::SetIconSnap(false);
+        return;
+    }
+    desktop::HoldIconSnap(app.layoutFile);
+    app.iconSnapHeld = true;
+}
+
+bool SameIconId(std::wstring_view left, std::wstring_view right) {
+    return CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
+        right.data(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+}
+
+void ReleaseIconPositions(Application& app) {
+    if (!app.iconSnapHeld) return;
+    if (!app.pageIconsParked.empty()) return;
+    app.iconSnapHeld = false;
+    desktop::ReleaseIconSnap(app.layoutFile);
+}
+
+// Whether an icon saved by an earlier run sits on a page that is not showing. Turning
+// alignment back on at start would drag all of those onto the screen.
+bool ParkedByEarlierRun(const Application& app) {
+    if (!app.pageOptions.enabled) return false;
+    for (const auto& item : app.iconPages) {
+        const auto page = app.displayPages.find(item.display);
+        if (item.page != (page == app.displayPages.end() ? 0u : page->second)) return true;
+    }
+    return false;
+}
+
+// The shell applies a position after SelectAndPositionItems returns. Snap has to stay
+// off until those retries finish, or the late move lands back on the first column.
+void QueueIconSettle(Application& app, const std::vector<iconpages::Move>& moves) {
+    for (const auto& move : moves) {
+        const auto found = std::find_if(app.pageIconSettle.begin(), app.pageIconSettle.end(),
+            [&](const iconpages::Move& pending) { return SameIconId(pending.id, move.id); });
+        if (found == app.pageIconSettle.end()) app.pageIconSettle.push_back(move);
+        else found->at = move.at;
+    }
+    app.pageIconSettleLeft = 2;
+    if (app.tray) SetTimer(app.tray, iconDragSettleTimer, 200, nullptr);
+}
+
+void ArrangeDesktopIconsNow(Application& app) {
+    if (!app.pageOptions.enabled && app.iconPages.empty()) return;
+    std::vector<iconpages::LiveIcon> live;
+    if (!iconpages::ReadLive(live, &app.pageIconTotal)) return;
+    const auto screen = IconScreen();
+    const auto fences = FenceIconIds(app);
+    bool changed = false;
+    // The first pass after a start: an icon an earlier run parked, which the shell has
+    // dragged back since, keeps the home that run saved.
+    if (!app.iconPagesSeeded && app.pageOptions.enabled) {
+        app.pageIconsParked.clear();
+        for (const auto& item : app.iconPages) {
+            const auto page = app.displayPages.find(item.display);
+            const bool elsewhere = item.page != (page == app.displayPages.end() ? 0u : page->second);
+            if (elsewhere && !std::any_of(fences.begin(), fences.end(), [&](const std::wstring& id) {
+                    return SameIconId(id, item.id); }))
+                app.pageIconsParked.push_back(item.id);
+        }
+    }
+    if (app.pageOptions.enabled && !app.topology.displays.empty()) {
+        std::vector<iconpages::Monitor> monitors;
+        monitors.reserve(app.topology.displays.size());
+        for (const auto& display : app.topology.displays) {
+            const auto page = app.displayPages.find(display.identity);
+            monitors.push_back({display.identity, display.work,
+                page == app.displayPages.end() ? 0u : page->second});
+        }
+        const bool seed = !app.iconPagesSeeded;
+        if (iconpages::Adopt(app.iconPages, live, fences, monitors, screen.area, seed)) changed = true;
+        const int cellWidth = std::max(GetSystemMetrics(SM_CXICONSPACING), 32);
+        const int cellHeight = std::max(GetSystemMetrics(SM_CYICONSPACING), 32);
+        if (iconpages::Separate(app.iconPages, fences, monitors, cellWidth, cellHeight)) changed = true;
+        if (!live.empty()) app.iconPagesSeeded = true;
+    }
+    auto arranged = iconpages::Arrange(app.iconPages, live, app.displayPages, screen, fences,
+        app.pageIconsParked, !app.pageOptions.enabled);
+    if (arranged.changed) changed = true;
+    app.iconPages = std::move(arranged.assignments);
+    app.pageIconsParked = std::move(arranged.parked);
+    app.pageIconArrangedAt = GetTickCount64();
+    app.pageIconShortSince = 0;
+    if (changed) iconpages::Save(app.layoutFile, app.iconPages);
+    if (app.pageIconDrag) {
+        const auto carried = [&](const std::wstring& id) {
+            return std::any_of(app.pageCarried.begin(), app.pageCarried.end(),
+                [&](const CarriedIcon& icon) { return SameIconId(icon.id, id); });
+        };
+        std::erase_if(arranged.moves, [&](const iconpages::Move& move) { return carried(move.id); });
+        std::erase_if(app.pageIconSettle, [&](const iconpages::Move& move) { return carried(move.id); });
+    }
+    const bool placing = app.pageOptions.enabled && !arranged.moves.empty();
+    if (placing || !app.pageIconsParked.empty()) HoldIconPositions(app);
+    iconpages::MoveTo(arranged.moves);
+    if (placing) {
+        if (app.tray) QueueIconSettle(app, arranged.moves);
+        else ReleaseIconPositions(app);
+    } else if (!arranged.moves.empty() && app.tray) {
+        QueueIconSettle(app, arranged.moves);
+    } else if (app.pageIconSettleLeft <= 0) {
+        ReleaseIconPositions(app);
+    }
+    if (app.tray) {
+        if (app.pageIconsParked.empty()) KillTimer(app.tray, iconParkTimer);
+        else SetTimer(app.tray, iconParkTimer, iconParkPoll, nullptr);
+    }
+    if (!arranged.moves.empty() && !app.pageIconDrag) {
+        const auto monitor = CursorMonitor();
+        pages::ShowIndicator(app.instance, monitor, ActivePage(app, monitor), PageCount(app, monitor),
+            app.pageOptions, app.layoutFile);
+    }
+}
+
+// A desktop refresh makes the shell lay the icons out again, the parked ones included,
+// and alignment turned back on (Explorer starting again, the desktop's View menu) drags
+// them onto the first column. The arrange parks them again. A list with fewer icons
+// than before is one the shell is still filling: an icon the arrange has not read loses
+// the home it had, so that waits.
+void CheckParkedIcons(Application& app) {
+    // The shell moves the icons a moment after they are arranged.
+    if (app.pageIconDrag || GetTickCount64() - app.pageIconArrangedAt < 600) return;
+    iconpages::Spots spots;
+    if (!iconpages::ReadSpots(IconScreen().area, spots)) return;
+    const auto now = GetTickCount64();
+    if (spots.total < app.pageIconTotal && now - std::exchange(app.pageIconShortSince,
+            app.pageIconShortSince ? app.pageIconShortSince : now) < 1500) return;
+    app.pageIconShortSince = 0;
+    if (spots.total == app.pageIconTotal &&
+        !iconpages::Moved(spots, static_cast<int>(app.pageIconsParked.size()))) {
+        app.pageIconRepairs = 0;
+        return;
+    }
+    // Three in a row without a quiet check between them: something does not stay fixed.
+    if (++app.pageIconRepairs > 3 && now - app.pageIconArrangedAt < 5000) return;
+    // The shell has taken to arranging the icons again; what the tray menu last chose
+    // does not say whether it still does.
+    if (spots.arranged) app.autoArrangeKnown = false;
+    ApplyIconPages(app);
+}
+
+std::wstring MoveSelectedIcons(Application& app, HMONITOR monitor, unsigned page) {
+    if (!app.pageOptions.enabled) return L"请先启用桌面页面。";
+    if (!monitor || page >= PageCount(app, monitor) || (page != 0 && !CanSwitchPage(app)))
+        return L"这个页面现在不能使用。";
+    std::vector<iconpages::LiveIcon> live;
+    if (!iconpages::ReadLive(live)) return L"读不到桌面图标。";
+    if (std::none_of(live.begin(), live.end(), [](const iconpages::LiveIcon& icon) { return icon.selected; })) {
+        // Nothing is picked on this page: the icons picked on the page just left are meant.
+        // They keep the spots they had there.
+        live = std::move(app.pageSelection);
+        app.pageSelection.clear();
+    }
+    const auto taken = iconpages::Take(app.iconPages, live, FenceIconIds(app), DisplayIdentity(app, monitor), page,
+        IconScreen().area);
+    if (!taken.moved && !taken.kept) return L"请先在桌面上选中要移动的图标。";
+    if (taken.changed && !iconpages::Save(app.layoutFile, app.iconPages)) return L"图标页面没有保存。";
+    const bool wasArranged = app.autoArrangeKnown ? app.autoArrange : desktop::IconAutoArrange();
+    ArrangeDesktopIconsNow(app);
+    auto text = L"已把 " + std::to_wstring(taken.moved) + L" 个图标放到第 " + std::to_wstring(page + 1) + L" 页。";
+    if (taken.kept) text += L"围栏里的 " + std::to_wstring(taken.kept) + L" 个没有移动。";
+    if (taken.moved && wasArranged && !app.autoArrange)
+        text += L"已关闭自动排列，否则图标会被拉回当前页。";
+    return text;
+}
+
+bool DesktopIconView(HWND window) {
+    if (!window) return false;
+    if (window == desktop::FindIconList()) return true;
+    wchar_t name[32]{};
+    if (!GetClassNameW(window, name, 32) || lstrcmpW(name, L"SysListView32") != 0) return false;
+    const HWND parent = GetParent(window);
+    return parent && GetClassNameW(parent, name, 32) && lstrcmpW(name, L"SHELLDLL_DefView") == 0;
+}
+
+void CarryIconDrag(Application& app, bool next);
+
+int NoteIconEdge(Application& app, POINT point) {
+    const int margin = std::max(MulDiv(32, GetDpiForSystem(), 96), 16);
+    const int travel = std::max(std::abs(point.x - app.pageIconDragStart.x),
+        std::abs(point.y - app.pageIconDragStart.y));
+    if (travel < margin / 2) return 0;
+    const auto display = std::find_if(app.topology.displays.begin(), app.topology.displays.end(),
+        [&](const desktop::Display& item) {
+            return point.x >= item.work.left && point.x < item.work.right &&
+                point.y >= item.work.top && point.y < item.work.bottom;
+        });
+    if (display == app.topology.displays.end()) return 0;
+    RECT works[16]{};
+    const auto count = std::min(app.topology.displays.size(), static_cast<std::size_t>(16));
+    for (std::size_t index = 0; index < count; ++index) works[index] = app.topology.displays[index].work;
+    const int edge = iconpages::PageEdge(point, display->work, std::span<const RECT>(works, count), margin);
+    if (edge) app.pageDragMonitor = display->handle;
+    return edge;
+}
+
+void ArmIconDrag(Application& app) {
+    if (!app.pageLeftHeld || !app.pageOptions.enabled || app.pageIconDropPending) return;
+    std::vector<iconpages::LiveIcon> live;
+    if (!iconpages::ReadLive(live)) return;
+    // The shell's grid cell, which is not square. The system metrics report a square one
+    // that stops short of the lower part of the label.
+    SIZE cell{GetSystemMetrics(SM_CXICONSPACING), GetSystemMetrics(SM_CYICONSPACING)};
+    if (const HWND list = desktop::FindIconList()) {
+        const LRESULT spacing = SendMessageW(list,LVM_GETITEMSPACING,FALSE,0);
+        if (LOWORD(spacing) && HIWORD(spacing)) cell = {LOWORD(spacing),HIWORD(spacing)};
+    }
+    const int cellWidth = std::max(static_cast<int>(cell.cx),32);
+    const int cellHeight = std::max(static_cast<int>(cell.cy),32);
+    const iconpages::LiveIcon* hit = nullptr;
+    for (const auto& icon : live) {
+        if (icon.id.empty()) continue;
+        if (app.pageIconDragStart.x >= icon.at.x && app.pageIconDragStart.x < icon.at.x + cellWidth &&
+            app.pageIconDragStart.y >= icon.at.y && app.pageIconDragStart.y < icon.at.y + cellHeight) {
+            hit = &icon;
+            break;
+        }
+    }
+    if (!hit) return;
+    const auto fences = FenceIconIds(app);
+    const auto blocked = [&](const std::wstring& id) {
+        return std::any_of(fences.begin(), fences.end(),
+            [&](const std::wstring& fence) { return SameIconId(fence, id); });
+    };
+    if (blocked(hit->id)) return;
+    app.pageCarried.clear();
+    const auto add = [&](const iconpages::LiveIcon& icon) {
+        if (icon.id.empty() || blocked(icon.id)) return;
+        if (std::any_of(app.pageCarried.begin(), app.pageCarried.end(),
+                [&](const CarriedIcon& carried) { return SameIconId(carried.id, icon.id); })) return;
+        app.pageCarried.push_back({icon.id, icon.at});
+    };
+    add(*hit);
+    if (hit->selected)
+        for (const auto& icon : live) if (icon.selected) add(icon);
+    app.pageIconDrag = !app.pageCarried.empty();
+    POINT cursor{};
+    if (!app.pageIconDrag || !GetCursorPos(&cursor)) return;
+    const int edge = NoteIconEdge(app, cursor);
+    if (!edge) app.pageEdgeLatched = false;
+    else if (!app.pageEdgeLatched) {
+        app.pageEdgeLatched = true;
+        CarryIconDrag(app, edge > 0);
+    }
+}
+
+void CarryIconDrag(Application& app, bool next) {
+    if (!app.pageLeftHeld || !app.pageOptions.enabled) return;
+    if (!app.pageIconDrag) ArmIconDrag(app);
+    if (!app.pageIconDrag || app.pageCarried.empty()) return;
+    const HMONITOR monitor = app.pageDragMonitor
+        ? app.pageDragMonitor
+        : MonitorFromPoint(app.pageIconDragStart, MONITOR_DEFAULTTONEAREST);
+    const unsigned count = PageCount(app, monitor);
+    const unsigned page = ActivePage(app, monitor);
+    if (count < 2 || (next ? page + 1 >= count : page == 0)) return;
+    const unsigned target = next ? page + 1 : page - 1;
+    // The icons are claimed by the page switch itself.
+    SelectDesktopPage(app, monitor, target);
+}
+
+void DropIconDrag(Application& app) {
+    app.pageIconDropPending = false;
+    app.pageIconDrag = false;
+    if (!app.pageIconCarried || app.pageCarried.empty()) {
+        app.pageCarried.clear();
+        app.pageIconCarried = false;
+        return;
+    }
+    const POINT cursor = app.pageIconDropAt;
+    const POINT delta{cursor.x - app.pageIconDragStart.x, cursor.y - app.pageIconDragStart.y};
+    const HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    RECT work{};
+    if (GetMonitorInfoW(monitor, &info)) work = info.rcWork;
+    const auto display = DisplayIdentity(app, monitor);
+    const unsigned page = ActivePage(app, monitor);
+    std::vector<iconpages::LiveIcon> claim;
+    std::vector<iconpages::Move> moves;
+    claim.reserve(app.pageCarried.size());
+    for (const auto& icon : app.pageCarried) {
+        POINT home{icon.origin.x + delta.x, icon.origin.y + delta.y};
+        if (work.right > work.left + 96 && work.bottom > work.top + 96) {
+            home.x = std::clamp(home.x, work.left + 8, work.right - 48);
+            home.y = std::clamp(home.y, work.top + 8, work.bottom - 48);
+        }
+        claim.push_back({icon.id, home, true});
+        moves.push_back({icon.id, home});
+    }
+    if (display) iconpages::Claim(app.iconPages, claim, FenceIconIds(app), display, page);
+    iconpages::Save(app.layoutFile, app.iconPages);
+    HoldIconPositions(app);
+    iconpages::MoveTo(moves);
+    if (app.tray) QueueIconSettle(app, moves);
+    else ReleaseIconPositions(app);
+    app.pageCarried.clear();
+    app.pageIconCarried = false;
+}
+
+void OnIconDrag(Application& app, int action) {
+    if (action == iconDragArm) ArmIconDrag(app);
+    else if (action == iconDragNext) CarryIconDrag(app, true);
+    else if (action == iconDragPrev) CarryIconDrag(app, false);
+    else if (action == iconDragDrop) DropIconDrag(app);
 }
 
 Application* pageInput = nullptr;
@@ -2899,13 +3676,44 @@ LRESULT CALLBACK PageMouse(int code, WPARAM message, LPARAM parameter) {
     auto* app = pageInput;
     if (code == HC_ACTION && app) {
         const auto& mouse = *reinterpret_cast<const MSLLHOOKSTRUCT*>(parameter);
-        if (message == WM_LBUTTONDOWN) app->pageLeftHeld = true;
-        if (message == WM_RBUTTONDOWN) app->pageRightHeld = true;
+        if (message == WM_LBUTTONDOWN) {
+            app->pageLeftHeld = true;
+            app->pageSwallowLeftUp = false;
+        }
+        if (message == WM_RBUTTONDOWN) {
+            app->pageRightHeld = true;
+            app->pageSwallowRightUp = false;
+        }
         if (message == WM_LBUTTONUP) app->pageLeftHeld = false;
         if (message == WM_RBUTTONUP) app->pageRightHeld = false;
+        if (message == WM_LBUTTONDOWN && app->pageOptions.enabled && !app->pageRightHeld &&
+            !app->pageIconDropPending && DesktopIconView(WindowFromPoint(mouse.pt))) {
+            app->pageEdgeLatched = false;
+            app->pageIconDrag = false;
+            app->pageIconCarried = false;
+            app->pageIconDragStart = mouse.pt;
+            PostMessageW(app->tray, iconDragNotice, iconDragArm, 0);
+        }
+        if (message == WM_MOUSEMOVE && app->pageIconDrag && app->pageLeftHeld && !app->pageRightHeld &&
+            !app->pageChordActive && app->pageOptions.enabled) {
+            const int edge = NoteIconEdge(*app, mouse.pt);
+            if (!edge) app->pageEdgeLatched = false;
+            else if (!app->pageEdgeLatched) {
+                app->pageEdgeLatched = true;
+                PostMessageW(app->tray, iconDragNotice, edge > 0 ? iconDragNext : iconDragPrev, 0);
+            }
+        }
+        if (message == WM_LBUTTONUP && (app->pageIconDrag || app->pageIconCarried)) {
+            app->pageIconDrag = false;
+            app->pageIconDropPending = true;
+            app->pageIconDropAt = mouse.pt;
+            PostMessageW(app->tray, iconDragNotice, iconDragDrop, 0);
+        }
         if (app->desktopPickerOpen || app->snapshotsOpen) {
             app->pageChordActive = false;
             app->pageChordUsed = false;
+            app->pageSwallowLeftUp = false;
+            app->pageSwallowRightUp = false;
             return CallNextHookEx(nullptr,code,message,parameter);
         }
         if (message == WM_MOUSEWHEEL && app->pageOptions.wheel && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
@@ -2924,6 +3732,8 @@ LRESULT CALLBACK PageMouse(int code, WPARAM message, LPARAM parameter) {
                 app->pageDragStart = mouse.pt;
                 app->pageChordActive = true;
                 app->pageChordUsed = true;
+                if (message == WM_LBUTTONDOWN) app->pageSwallowLeftUp = true;
+                else app->pageSwallowRightUp = true;
                 PostMessageW(under,WM_CANCELMODE,0,0);
                 return 1;
             }
@@ -2941,8 +3751,11 @@ LRESULT CALLBACK PageMouse(int code, WPARAM message, LPARAM parameter) {
         }
         if ((message == WM_LBUTTONUP || message == WM_RBUTTONUP) && app->pageChordUsed) {
             app->pageChordActive = false;
+            const bool swallow = message == WM_LBUTTONUP ? app->pageSwallowLeftUp : app->pageSwallowRightUp;
+            if (message == WM_LBUTTONUP) app->pageSwallowLeftUp = false;
+            else app->pageSwallowRightUp = false;
             if (!app->pageLeftHeld && !app->pageRightHeld) app->pageChordUsed = false;
-            return 1;
+            if (swallow) return 1;
         }
     }
     return CallNextHookEx(nullptr,code,message,parameter);
@@ -2974,6 +3787,10 @@ void UpdatePageInput(Application& app) {
     app.pageMouseHook = app.pageKeyboardHook = nullptr;
     app.pageChordActive = false;
     app.pageChordUsed = false;
+    app.pageSwallowLeftUp = false;
+    app.pageSwallowRightUp = false;
+    app.pageIconDrag = false;
+    app.pageEdgeLatched = false;
     app.pageLeftHeld = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
     app.pageRightHeld = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
     pageInput = &app;
@@ -2982,8 +3799,7 @@ void UpdatePageInput(Application& app) {
         app.previousPageRegistered = RegisterHotKey(app.tray,previousPageHotkey,MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,VK_PRIOR) != FALSE;
         app.nextPageRegistered = RegisterHotKey(app.tray,nextPageHotkey,MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,VK_NEXT) != FALSE;
     }
-    if (app.pageOptions.wheel || app.pageOptions.chordDrag)
-        app.pageMouseHook = SetWindowsHookExW(WH_MOUSE_LL,PageMouse,app.instance,0);
+    app.pageMouseHook = SetWindowsHookExW(WH_MOUSE_LL,PageMouse,app.instance,0);
     if (app.pageOptions.keyboard)
         app.pageKeyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL,PageKeyboard,app.instance,0);
 }
@@ -3030,6 +3846,32 @@ void ToggleVisibility(Application& app) {
     RefreshVisibleFences(app);
 }
 
+unsigned LowestFreeFenceNumber(const Application& app) {
+    std::vector<unsigned char> used(std::max<std::size_t>(app.fences.size() + 2, 2));
+    const auto claim = [&](std::wstring_view text) {
+        std::size_t end = text.size();
+        while (end && (text[end - 1] == L' ' || text[end - 1] == L'\t')) --end;
+        std::size_t start = end;
+        while (start && text[start - 1] >= L'0' && text[start - 1] <= L'9') --start;
+        if (start == end || !start || text[start - 1] != L' ') return;
+        unsigned value = 0;
+        for (std::size_t index = start; index < end; ++index) {
+            if (value > 100000) return;
+            value = value * 10 + static_cast<unsigned>(text[index] - L'0');
+        }
+        if (!value || value > 100000) return;
+        if (value >= used.size()) used.resize(value + 1);
+        used[value] = 1;
+    };
+    for (const auto& fence : app.fences) {
+        claim(fence->title);
+        claim(fence->appearance.name);
+    }
+    for (unsigned number = 1; number < used.size(); ++number)
+        if (!used[number]) return number;
+    return static_cast<unsigned>(used.size());
+}
+
 Fence* CreateFence(Application& app, const layout::FenceState* saved, int showCommand,
                    const Fence* neighbor = nullptr, bool loadPortal = true) {
     auto fence = std::make_unique<Fence>(app);
@@ -3046,8 +3888,9 @@ Fence* CreateFence(Application& app, const layout::FenceState* saved, int showCo
             fence->managedFolder = app.layoutFile.parent_path()/(app.layoutFile.stem().native()+L"-files")/key;
         }
     }
-    fence->title = TodoFence(*fence) ? L"DeskFences · 待办 " + std::to_wstring(app.nextNumber) :
-        L"DeskFences · 围栏 " + std::to_wstring(app.nextNumber);
+    const auto number = LowestFreeFenceNumber(app);
+    fence->title = TodoFence(*fence) ? L"DeskFences · 待办 " + std::to_wstring(number) :
+        L"DeskFences · 围栏 " + std::to_wstring(number);
     if (saved) fence->rolledUp = saved->rolledUp;
     if (saved && !TodoFence(*fence) && !saved->folder.empty()) {
         fence->portalRoot = std::filesystem::path(saved->folder).lexically_normal();
@@ -3059,10 +3902,11 @@ Fence* CreateFence(Application& app, const layout::FenceState* saved, int showCo
             const auto root = fence->portalRoot.lexically_normal().wstring();
             if (current.wstring().starts_with(root)) fence->listing.folder = std::move(current);
         }
-        fence->title = L"DeskFences · 文件夹门户 " + std::to_wstring(app.nextNumber);
+        fence->title = L"DeskFences · 文件夹门户 " + std::to_wstring(number);
     }
     const bool onDesktop = app.desktopMode;
     fence->appearance = saved ? saved->appearance : layout::DeskBoxAppearance();
+    fence->useDesktopIcons = fence->portalRoot.empty() && fence->managedFolder.empty() && !TodoFence(*fence);
     fence->window = CreateWindowExW(
         onDesktop ? WS_EX_TOOLWINDOW : 0, fenceClass, fence->title.c_str(), WS_THICKFRAME | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 460, 300, nullptr, nullptr, app.instance, fence.get());
@@ -3269,9 +4113,8 @@ void SelectTab(Fence& current, std::size_t index) {
     if (Collapsed(selected)) WarmItemIcons(selected);
     RefreshTabVisibility(current.app);
     SaveChanges(selected);
-    if (IsWindowVisible(selected.window)) {
+    if (IsWindowVisible(selected.window) && !desktop::HostedOnDesktop(selected.window))
         SetForegroundWindow(selected.window);
-    }
 }
 
 void DetachTab(Fence& fence) {
@@ -3317,7 +4160,7 @@ void GroupWith(Fence& source, Fence& destination) {
     PositionFence(source, source.preferredBounds);
     RefreshTabVisibility(app);
     SaveChanges(source);
-    SetForegroundWindow(source.window);
+    if (!desktop::HostedOnDesktop(source.window)) SetForegroundWindow(source.window);
 }
 
 bool CanGroupWith(const Fence& source, const Fence& target) {
@@ -3456,41 +4299,106 @@ void RetargetReferences(Application& app,const files::MoveResult& moved) {
     }
 }
 
+HWND PromptOwner(const Fence& fence) {
+    return fence.app.tray && IsWindow(fence.app.tray) ? fence.app.tray : nullptr;
+}
+
+void RepaintDesktopArea(HWND parent, const RECT& screen) {
+    if (!parent || !IsWindow(parent)) return;
+    RECT local = screen;
+    MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&local), 2);
+    InflateRect(&local, 8, 8);
+    RedrawWindow(parent, &local, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    if (const HWND host = GetParent(parent))
+        RedrawWindow(host, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    for (HWND child = GetWindow(parent, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        wchar_t name[32]{};
+        if (!GetClassNameW(child, name, 32) || lstrcmpW(name, L"SysListView32")) continue;
+        RECT icons = screen;
+        MapWindowPoints(nullptr, child, reinterpret_cast<POINT*>(&icons), 2);
+        InflateRect(&icons, 8, 8);
+        InvalidateRect(child, &icons, TRUE);
+    }
+}
+
+bool DestroyFenceWindow(Fence& fence) {
+    fence.closing = true;
+    const HWND window = fence.window;
+    if (!IsWindow(window)) return true;
+    RECT screen{};
+    const bool hasRect = GetWindowRect(window, &screen) != FALSE;
+    const HWND parent = GetParent(window);
+    const int width = hasRect ? screen.right - screen.left : 0;
+    const int height = hasRect ? screen.bottom - screen.top : 0;
+    // Show Desktop keeps these windows parented to the icon view, and that view
+    // does not erase a child after it is destroyed. Hide and repaint the hole first.
+    desktop::SetHideAllowed(window, true);
+    if (parent) {
+        SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+        if (hasRect) RepaintDesktopArea(parent, screen);
+    }
+    if (DestroyWindow(window)) {
+        if (parent && hasRect) RepaintDesktopArea(parent, screen);
+        return true;
+    }
+    fence.closing = false;
+    desktop::SetHideAllowed(window, false);
+    if (parent && hasRect) {
+        POINT origin{screen.left, screen.top};
+        ScreenToClient(parent, &origin);
+        SetWindowPos(window, nullptr, origin.x, origin.y, std::max(1, width), std::max(1, height),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    return false;
+}
+
 void DeleteFence(Fence& fence) {
     auto& app = fence.app;
     if (app.settingsOpen || app.movingFiles) return;
-    if (MessageBoxW(fence.window, L"解散这个围栏？围栏文件将移回桌面，引用的原文件保留在原位置。",
-                    L"DeskFences", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES) {
+    const HWND prompt = PromptOwner(fence);
+    if (MessageBoxW(prompt, L"解散这个围栏？围栏文件将移回桌面，引用的原文件保留在原位置。",
+                    L"DeskFences", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_TOPMOST) != IDYES) {
         return;
     }
     if (!fence.managedFolder.empty()) {
-        files::Paths contents;
         std::error_code error;
-        for (std::filesystem::directory_iterator item(fence.managedFolder,error),end;
-             !error && item != end; item.increment(error)) contents.push_back(item->path());
-        if (error) return;
-        PWSTR desktop = nullptr;
-        if (FAILED(SHGetKnownFolderPath(FOLDERID_Desktop,0,nullptr,&desktop))) return;
-        app.movingFiles = true;
-        const auto moved = files::Move(fence.window,contents,desktop);
-        app.movingFiles = false;
-        CoTaskMemFree(desktop);
-        RetargetReferences(app,moved);
-        if (!moved.complete) {
-            SaveChanges(fence);
-            MessageBoxW(fence.window,L"部分文件尚未移回桌面，围栏已保留。",L"解散围栏",MB_ICONINFORMATION);
-            return;
+        const bool exists = std::filesystem::exists(fence.managedFolder, error) && !error;
+        error.clear();
+        if (exists) {
+            files::Paths contents;
+            for (std::filesystem::directory_iterator item(fence.managedFolder,error),end;
+                 !error && item != end; item.increment(error)) contents.push_back(item->path());
+            if (error) {
+                MessageBoxW(prompt, L"无法读取围栏文件夹，围栏已保留。", L"DeskFences", MB_ICONWARNING | MB_TOPMOST);
+                return;
+            }
+            PWSTR desktop = nullptr;
+            if (FAILED(SHGetKnownFolderPath(FOLDERID_Desktop,0,nullptr,&desktop))) return;
+            app.movingFiles = true;
+            const auto moved = files::Move(fence.window,contents,desktop);
+            app.movingFiles = false;
+            CoTaskMemFree(desktop);
+            RetargetReferences(app,moved);
+            if (!moved.complete) {
+                SaveChanges(fence);
+                MessageBoxW(prompt,L"部分文件尚未移回桌面，围栏已保留。",L"解散围栏",MB_ICONINFORMATION | MB_TOPMOST);
+                return;
+            }
+            std::filesystem::remove(fence.managedFolder,error);
         }
-        std::filesystem::remove(fence.managedFolder,error);
     }
     if (!SaveLayout(app, &fence)) {
-        MessageBoxW(fence.window, L"无法保存布局，请重试。", L"DeskFences", MB_ICONWARNING);
+        MessageBoxW(prompt, L"无法保存布局，请重试。", L"DeskFences", MB_ICONWARNING | MB_TOPMOST);
         return;
     }
     const auto entry = std::find_if(app.fences.begin(), app.fences.end(),
                                     [&fence](const auto& item) { return item.get() == &fence; });
     const auto group = fence.tabGroup;
-    DestroyWindow(fence.window);
+    if (!DestroyFenceWindow(fence)) {
+        SaveLayout(app);
+        MessageBoxW(prompt, L"暂时无法关闭这个围栏。", L"DeskFences", MB_ICONWARNING | MB_TOPMOST);
+        return;
+    }
     app.fences.erase(entry);
     SyncDesktopIcons(app);
     if (group) {
@@ -3598,11 +4506,17 @@ bool ImportFiles(Fence& fence, const files::Paths& sources, bool reference) {
     if (fence.app.movingFiles) return false;
     if (reference) {
         bool added = false;
-        for (const auto& path : sources) added |= AddReference(fence,path.native());
+        for (const auto& path : sources) {
+            const auto shortcut = fence_shell::MakeDesktopShortcut(path);
+            added |= AddReference(fence, (shortcut.empty() ? path : shortcut).native());
+            if (!shortcut.empty()) fence.desktopItems.insert(shortcut.native());
+        }
         if (added) {
             RefreshShellFolders(fence.app);
             if (fence.appearance.sortBy != layout::SortBy::None) SortFence(fence);
             SaveChanges(fence);
+            SyncDesktopIcons(fence.app);
+            PlaceFenceIcons(fence);
         }
         return added;
     }
@@ -3617,6 +4531,7 @@ bool ImportFiles(Fence& fence, const files::Paths& sources, bool reference) {
     RetargetReferences(fence.app,moved);
     for (const auto& path : moved.arrived) AddReference(fence,path.native());
     SyncDesktopIcons(fence.app);
+    RefreshFenceFolder(fence);
     if (fence.appearance.sortBy != layout::SortBy::None) SortFence(fence);
     SaveChanges(fence);
     WatchManagedFiles(fence);
@@ -3662,6 +4577,7 @@ bool ImportFiles(Fence& fence, const files::Paths& sources, files::DropMode mode
     if (fence.appearance.sortBy != layout::SortBy::None) SortFence(fence);
     const bool saved = SaveChanges(fence);
     if (saved) SyncDesktopIcons(fence.app);
+    PlaceFenceIcons(fence);
     InvalidateRect(fence.list, nullptr, FALSE);
     if (!complete) MessageBoxW(fence.window, L"部分文件未能显示在围栏，已完成的文件仍在桌面文件夹中。",
         L"显示在围栏", MB_ICONINFORMATION);
@@ -4052,18 +4968,24 @@ void OpenPlugins(Application& app, HWND owner) {
         }
     }, [&app] { ReleaseTodoPlugins(app); }, [&app] {
         if (app.tray) PostMessageW(app.tray, todoReloadId, 0, 0);
-    });
+    }, [&app] { UnloadTodoPlugins(app); });
     app.pluginsOpen = false;
 }
 
-void ReleaseTodoPlugins(Application& app) {
+void UnloadTodoPlugins(Application& app) {
     for (const auto& fence : app.fences) {
         if (fence->todoPluginView && fence->todoPlugin && fence->todoPlugin->destroy)
             fence->todoPlugin->destroy(std::exchange(fence->todoPluginView, nullptr));
         if (fence->todoPluginModule) FreeLibrary(std::exchange(fence->todoPluginModule, nullptr));
         fence->todoPlugin = nullptr;
-        if (TodoFence(*fence) && !Collapsed(*fence) && !fence->appearance.hideItems) EnsureTodoView(*fence);
     }
+}
+
+void ReleaseTodoPlugins(Application& app) {
+    UnloadTodoPlugins(app);
+    for (const auto& fence : app.fences)
+        if (TodoFence(*fence) && !Collapsed(*fence) && !fence->appearance.hideItems) EnsureTodoView(*fence);
+    if (app.tray) PostMessageW(app.tray, desktopSync, 0, 0);
 }
 
 void OpenPeekSettings(Application& app, HWND owner) {
@@ -4175,7 +5097,10 @@ void OpenDesktopPages(Fence& fence, HWND owner) {
         SelectDesktopPage(app,monitor,page);
         CreateFenceFromTray(app,monitor);
     };
-    editor.changed = [&app] { UpdatePageInput(app); RefreshVisibleFences(app); };
+    editor.moveIcons = [&app](HMONITOR monitor,unsigned page) {
+        return MoveSelectedIcons(app,monitor,page);
+    };
+    editor.changed = [&app] { UpdatePageInput(app); RefreshVisibleFences(app); ApplyIconPages(app); };
     editor.dissolve = [&app,&fence,owner] {
         app.pendingDissolve=fence.window;
         PostMessageW(owner,WM_CLOSE,0,0);
@@ -4343,7 +5268,7 @@ void ConfigurePageMenu(HMENU menu, const Application& app, HMONITOR monitor, con
 
 void CreateFenceFromTray(Application& app, HMONITOR monitor, bool todo) {
     if (todo && !plugins::TodoPluginAvailable(app.layoutFile)) {
-        MessageBoxW(app.tray, L"请先在“设置 → 插件 → 待办设置”中启用待办插件，并确保 DeskFences.Todo.dll 已安装。",
+        MessageBoxW(app.tray, L"请先在“设置 → 插件”中安装并启用待办插件。",
                     L"DeskFences", MB_OK | MB_ICONINFORMATION);
         return;
     }
@@ -4649,6 +5574,7 @@ LRESULT CALLBACK TrayProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         SyncDesktop(*app, true);
         UpdateRuleMonitoring(*app, true);
         SetTimer(window, topologyTimer, 200, nullptr);
+        if (!app->pageIconsParked.empty()) SetTimer(window, iconParkTimer, 750, nullptr);
         return 0;
     }
     if (app && message == desktopFilesChanged) {
@@ -4698,6 +5624,14 @@ LRESULT CALLBACK TrayProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         }
         return 0;
     }
+    if (app && message == arrangeDesktopIcons) {
+        ArrangeDesktopIconsNow(*app);
+        return 0;
+    }
+    if (app && message == iconDragNotice) {
+        OnIconDrag(*app, static_cast<int>(wParam));
+        return 0;
+    }
     if (app && message == switchDesktopPage) {
         const auto monitor = reinterpret_cast<HMONITOR>(lParam);
         const auto count = PageCount(*app,monitor);
@@ -4734,6 +5668,26 @@ LRESULT CALLBACK TrayProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
     }
     if (app && message == WM_TIMER && wParam == desktopIconsTimer) {
         SyncDesktopIcons(*app, false);
+        return 0;
+    }
+    if (app && message == WM_TIMER && wParam == iconDragSettleTimer) {
+        if (!app->pageIconSettle.empty()) iconpages::MoveTo(app->pageIconSettle);
+        if (--app->pageIconSettleLeft > 0) return 0;
+        KillTimer(window, iconDragSettleTimer);
+        app->pageIconSettle.clear();
+        ReleaseIconPositions(*app);
+        return 0;
+    }
+    if (app && message == WM_TIMER && wParam == iconParkTimer) {
+        if (!app->pageIconsParked.empty()) CheckParkedIcons(*app);
+        return 0;
+    }
+    if (app && message == WM_TIMER && wParam == iconPlaceTimer) {
+        KillTimer(window, iconPlaceTimer);
+        for (const auto& fence : app->fences) {
+            if (UsesDesktopIcons(*fence)) PlaceFenceIcons(*fence);
+            else RefreshFenceFolder(*fence);
+        }
         return 0;
     }
     if (app && message == WM_TIMER && wParam == showDesktopTimer) {
@@ -5039,7 +5993,10 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
     }
     case WM_SIZE:
         if (wParam == SIZE_MINIMIZED && KeepFenceVisible(*fence)) {
-            if (!fence->holdingDesktop) ShowFenceAtDesktopDepth(*fence);
+            if (!fence->holdingDesktop) {
+                desktop::AttachToDesktop(window);
+                ShowFenceAtDesktopDepth(*fence);
+            }
             return 0;
         }
         if (fence->quietResize) {
@@ -5109,8 +6066,15 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
     }
     case WM_MOUSEMOVE:
     case WM_NCMOUSEMOVE:
+        if (fence->desktopSizeHit && GetCapture() == window) DragDesktopMove(*fence, window);
         FadeMouseMove(*fence, window, message == WM_NCMOUSEMOVE);
         return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE && fence->desktopSizeHit) {
+            FinishDesktopMove(*fence, window, true);
+            return 0;
+        }
+        break;
     case WM_MOUSELEAVE:
     case WM_NCMOUSELEAVE:
         FadeMouseLeave(*fence, window, message == WM_NCMOUSELEAVE);
@@ -5126,6 +6090,10 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         break;
     }
     case WM_LBUTTONUP: {
+        if (fence->desktopSizeHit) {
+            FinishDesktopMove(*fence, window, false);
+            return 0;
+        }
         const HWND pressed = std::exchange(fence->pressedHeaderButton, nullptr);
         if (pressed) {
             if (GetCapture() == window) ReleaseCapture();
@@ -5141,6 +6109,8 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         break;
     }
     case WM_CAPTURECHANGED:
+        if (fence->desktopSizeHit && reinterpret_cast<HWND>(lParam) != window)
+            FinishDesktopMove(*fence, window, true);
         if (fence->pressedHeaderButton) {
             fence->pressedHeaderButton = nullptr;
             InvalidateHeader(*fence);
@@ -5408,6 +6378,47 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         }
         if (fence->appearance.fadeWhenIdle) PostMessageW(window, fadeRecheck, 0, 0);
         break;
+    case WM_SETFOCUS:
+        // Focus can still arrive from a child control. Put the fences back above the icons.
+        if (desktop::HostedOnDesktop(window) && fence->app.tray)
+            PostMessageW(fence->app.tray, desktopSync, 0, 0);
+        break;
+    case WM_MOUSEACTIVATE: {
+        // Activating any desktop child raises Explorer's icon view over every fence,
+        // and the system then cancels the caption drag before the window moves.
+        // Eat the click and do the move or the click ourselves.
+        if (!desktop::HostedOnDesktop(window)) break;
+        POINT cursor{};
+        if (GetCursorPos(&cursor)) {
+            POINT local = cursor;
+            ScreenToClient(window, &local);
+            const HWND child = ChildWindowFromPointEx(window, local,
+                CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT);
+            // A click on the plugin, its buttons, or the list belongs to that child.
+            // Eating it here made those buttons look gone: the window stayed painted
+            // and never received the click.
+            if (child && child != window) return MA_NOACTIVATE;
+        }
+        UINT mouse = 0;
+        WPARAM hit = HTCLIENT;
+        DecodeMouseActivate(wParam, lParam, mouse, hit);
+        if (hit == HTNOWHERE) hit = FenceHitTest(*fence, GetMessagePos());
+        const bool left = mouse == WM_LBUTTONDOWN || mouse == WM_LBUTTONDBLCLK ||
+            mouse == WM_NCLBUTTONDOWN || mouse == WM_NCLBUTTONDBLCLK;
+        const bool right = mouse == WM_RBUTTONDOWN || mouse == WM_NCRBUTTONDOWN;
+        if (left && mouse != WM_LBUTTONDBLCLK && mouse != WM_NCLBUTTONDBLCLK &&
+            hit != HTCLIENT && hit != static_cast<WPARAM>(HTERROR) && !fence->appearance.locked) {
+            if (hit == HTCAPTION && (GetAsyncKeyState(VK_RBUTTON) & 0x8000)) return MA_NOACTIVATEANDEAT;
+            StartDesktopMove(*fence, window, hit);
+        } else if (left && (mouse == WM_LBUTTONDBLCLK || mouse == WM_NCLBUTTONDBLCLK) && hit == HTCAPTION) {
+            ToggleRollup(*fence, true);
+        } else if (right && hit == HTCAPTION && (GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
+            return MA_NOACTIVATEANDEAT;
+        } else if (mouse) {
+            PostClientClick(window, mouse);
+        }
+        return MA_NOACTIVATEANDEAT;
+    }
     case WM_ENTERSIZEMOVE: {
         fence->sizingFrame = true;
         UpdateFade(*fence);
@@ -5519,6 +6530,12 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
             UpdateBackdrop(*fence);
             RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
         }
+        if (desktop::HostedOnDesktop(window) && movedByTitle) {
+            RECT vacated = fence->moveOrigin;
+            RECT current{};
+            if (GetWindowRect(window, &current)) UnionRect(&vacated, &vacated, &current);
+            RepaintDesktopArea(GetParent(window), vacated);
+        }
         return 0;
     }
     case WM_NCLBUTTONDOWN:
@@ -5536,10 +6553,12 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         break;
     case WM_WINDOWPOSCHANGING: {
         auto* pos = reinterpret_cast<WINDOWPOS*>(lParam);
+        // An intentional close must be allowed to hide. Blocking it leaves the window up.
+        if (fence->closing) break;
         if (pos && KeepFenceVisible(*fence) && !fence->holdingDesktop && !desktop::HideAllowed(window) &&
             (IsWindowVisible(window) || IsIconic(window))) {
-            const bool iconic = pos->x == -32000 || pos->y == -32000;
-            const bool bury = !(pos->flags & SWP_NOZORDER) && pos->hwndInsertAfter == HWND_BOTTOM;
+            const bool iconic = pos->x <= -32000 || pos->y <= -32000;
+            const bool bury = !(pos->flags & SWP_NOZORDER) && desktop::SinksBelowDesktop(pos->hwndInsertAfter);
             const bool sink = (pos->flags & SWP_HIDEWINDOW) || iconic || bury;
             if (sink) {
                 pos->flags &= ~SWP_HIDEWINDOW;
@@ -5551,6 +6570,7 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
     }
     case WM_SYSCOMMAND:
         if ((wParam & 0xFFF0) == SC_MINIMIZE && KeepFenceVisible(*fence)) {
+            desktop::AttachToDesktop(window);
             ShowFenceAtDesktopDepth(*fence);
             WatchShowDesktop(fence->app);
             return 0;
@@ -5658,6 +6678,8 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         RequestExit();
         return 0;
     case WM_DESTROY:
+        fence_shell::CloseFolder(fence->folderBrowser);
+        fence_shell::DestroyBackdrop(fence->iconBackdrop);
         if (fence->fileDropRegistered) RevokeDragDrop(fence->list);
         if (fence->headerDropRegistered) RevokeDragDrop(window);
         if (fence->dropFolder) {
@@ -6081,6 +7103,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     app.organizingPlans = organizer::Load(app.layoutFile);
     app.organizerEnabled = organizer::Enabled(app.layoutFile);
     app.pageOptions = pages::Load(app.layoutFile);
+    app.iconPages = iconpages::Load(app.layoutFile);
     app.fencesHidden = app.pageOptions.fencesHidden;
     app.desktopMode = app.pageOptions.desktopMode;
     app.pinned = app.pageOptions.pinned;
@@ -6128,6 +7151,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
             desktopSignalWindow = app.tray;
             ReloadSnapshotAutomation(app);
             if (app.autoArrangeKnown) desktop::SetIconAutoArrange(app.autoArrange);
+            if (ParkedByEarlierRun(app)) {
+                desktop::HoldIconSnap(app.layoutFile);
+                app.iconSnapHeld = true;
+            } else {
+                desktop::ReleaseIconSnap(app.layoutFile);
+            }
             app.foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
                 nullptr, ForegroundChanged, 0, 0, WINEVENT_OUTOFCONTEXT);
             const DWORD process = GetCurrentProcessId();
@@ -6135,9 +7164,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
                 nullptr, DesktopKept, process, 0, WINEVENT_OUTOFCONTEXT);
             app.cloakHook = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED,
                 nullptr, DesktopKept, process, 0, WINEVENT_OUTOFCONTEXT);
+            app.showHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW,
+                nullptr, DesktopKept, 0, 0, WINEVENT_OUTOFCONTEXT);
             StartDesktopVisibility(app);
         }
         SyncDesktopIcons(app);
+        ApplyIconPages(app);
         UpdateRuleMonitoring(app);
         if (!app.fences.empty() && showCommand != SW_HIDE && !CanSwitchPage(app) &&
             std::none_of(app.fences.begin(), app.fences.end(), [](const auto& fence) {
@@ -6153,6 +7185,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     MSG message{};
     BOOL result = -1;
     while (started && (result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+        // A dialog opened from a fence used to disable Progman and sometimes never
+        // turned it back on. The nested dialog loop does not pass through here, so
+        // this only repairs the desktop once that dialog has returned.
+        ui::ReleaseStuckShell();
         if (app.peekShortcut.Matches(message)) {
             TogglePeek(app);
             continue;
@@ -6176,6 +7212,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+    if (!app.iconPages.empty()) iconpages::Save(app.layoutFile, app.iconPages);
     if (!app.fences.empty()) {
         for (const auto& fence : app.fences) {
             if (!IsIconic(fence->window) && !IsZoomed(fence->window)) {
@@ -6198,6 +7235,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         app.pageOptions.snap = app.snap;
         pages::Save(app.layoutFile, app.pageOptions);
     }
+    fence_shell::RestoreIconLayer();
     SyncDesktopIcons(app, true, true);
     if (app.pageMouseHook) UnhookWindowsHookEx(app.pageMouseHook);
     if (app.pageKeyboardHook) UnhookWindowsHookEx(app.pageKeyboardHook);
@@ -6216,6 +7254,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         if (app.foregroundHook) UnhookWinEvent(app.foregroundHook);
         if (app.minimizeHook) UnhookWinEvent(app.minimizeHook);
         if (app.cloakHook) UnhookWinEvent(app.cloakHook);
+        if (app.showHook) UnhookWinEvent(app.showHook);
         auto icon = TrayIcon(app);
         Shell_NotifyIconW(NIM_DELETE, &icon);
         DestroyWindow(app.tray);

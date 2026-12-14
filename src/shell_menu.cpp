@@ -112,9 +112,17 @@ bool Show(HWND owner,std::vector<std::wstring>& paths,POINT point) {
     if(!context.third) menu->QueryInterface(IID_PPV_ARGS(&context.second));
     if(SUCCEEDED(result)) {
         SetWindowSubclass(owner,Messages,73,reinterpret_cast<DWORD_PTR>(&context));
-        SetForegroundWindow(owner);
+        // Activating a desktop child raises the icon view over every fence.
+        const HWND foreground = GetForegroundWindow();
+        const DWORD foregroundThread = GetWindowThreadProcessId(foreground, nullptr);
+        const DWORD current = GetCurrentThreadId();
+        const bool hosted = GetParent(owner) != nullptr;
+        const bool attached = hosted && foregroundThread && foregroundThread != current &&
+            AttachThreadInput(current, foregroundThread, TRUE);
+        if (!hosted) SetForegroundWindow(owner);
         const auto action=TrackPopupMenu(popup,TPM_RETURNCMD|TPM_RIGHTBUTTON,point.x,point.y,0,owner,nullptr);
         PostMessageW(owner,WM_NULL,0,0);
+        if (attached) AttachThreadInput(current, foregroundThread, FALSE);
         RemoveWindowSubclass(owner,Messages,73);
         if(action) {
             wchar_t verb[80]{};

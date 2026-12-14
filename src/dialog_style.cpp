@@ -271,6 +271,8 @@ LRESULT CALLBACK Child(HWND window, UINT message, WPARAM wParam, LPARAM lParam, 
         return DefSubclassProc(window, message, wParam, lParam);
     }
     if (control == Control::Swatch) {
+        // The map paints every pixel itself. Erasing first flashes the dialog color while dragging.
+        if (message == WM_ERASEBKGND) return TRUE;
         // Keep the static's own paint so the color map still arrives as WM_DRAWITEM.
         // Clicks stay on this control, so also hand them to the dialog that samples them.
         if (message == WM_LBUTTONDOWN || message == WM_MOUSEMOVE || message == WM_LBUTTONUP) {
@@ -872,18 +874,41 @@ void CloseDialogsForExit() {
     }
 }
 
+bool ShellClass(HWND window) {
+    wchar_t name[32]{};
+    if (!window || !GetClassNameW(window, name, 32)) return false;
+    return !lstrcmpW(name, L"Progman") || !lstrcmpW(name, L"WorkerW") ||
+        !lstrcmpW(name, L"SHELLDLL_DefView");
+}
+
+HWND DialogOwner(HWND owner) {
+    if (!owner) return nullptr;
+    // DialogBox disables its owner for the whole modal loop. A fence is a child of
+    // the desktop, so the top-level owner is Progman. Disabling that drops every
+    // click on the desktop, and the disable can stay after the dialog is gone.
+    if (GetWindowLongPtrW(owner, GWL_STYLE) & WS_CHILD)
+        owner = GetAncestor(owner, GA_ROOT);
+    return ShellClass(owner) ? nullptr : owner;
+}
+
+void ReleaseStuckShell() {
+    const HWND shell = GetShellWindow();
+    if (!shell || IsWindowEnabled(shell) || GetWindow(shell, GW_ENABLEDPOPUP)) return;
+    EnableWindow(shell, TRUE);
+}
+
 INT_PTR ShowDialogTemplate(HINSTANCE instance, const DLGTEMPLATE* resource, HWND owner, DLGPROC procedure, LPARAM data) {
     if (closingDialogs) return IDCANCEL;
-    if (!pageHost && owner && (GetWindowLongPtrW(owner, GWL_STYLE) & WS_CHILD))
-        owner = GetAncestor(owner, GA_ROOT);
+    if (!pageHost) owner = DialogOwner(owner);
     DialogEntry entry{procedure, data};
-    return DialogBoxIndirectParamW(instance, resource, owner, StartDialog, reinterpret_cast<LPARAM>(&entry));
+    const auto result = DialogBoxIndirectParamW(instance, resource, owner, StartDialog, reinterpret_cast<LPARAM>(&entry));
+    ReleaseStuckShell();
+    return result;
 }
 
 INT_PTR ShowDialog(HINSTANCE instance, LPCWSTR resource, HWND owner, DLGPROC procedure, LPARAM data) {
     if (closingDialogs) return IDCANCEL;
-    if (!pageHost && owner && (GetWindowLongPtrW(owner, GWL_STYLE) & WS_CHILD))
-        owner = GetAncestor(owner, GA_ROOT);
+    if (!pageHost) owner = DialogOwner(owner);
     DialogEntry entry{procedure, data};
     if (IS_INTRESOURCE(resource)) entry.resource = static_cast<UINT>(reinterpret_cast<UINT_PTR>(resource));
     if (pageHost) {
@@ -909,9 +934,12 @@ INT_PTR ShowDialog(HINSTANCE instance, LPCWSTR resource, HWND owner, DLGPROC pro
         const auto result = DialogBoxIndirectParamW(instance, reinterpret_cast<DLGTEMPLATE*>(buffer.data()), entry.host,
             StartDialog, reinterpret_cast<LPARAM>(&entry));
         RemovePropW(entry.host, L"DeskFences.SettingsChild");
+        ReleaseStuckShell();
         return result;
     }
-    return DialogBoxParamW(instance, resource, owner, StartDialog, reinterpret_cast<LPARAM>(&entry));
+    const auto result = DialogBoxParamW(instance, resource, owner, StartDialog, reinterpret_cast<LPARAM>(&entry));
+    ReleaseStuckShell();
+    return result;
 }
 
 void EmbedPage(HWND host, const RECT& area, const std::function<void()>& open) {
