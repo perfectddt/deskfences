@@ -18,14 +18,23 @@ constexpr UINT_PTR sidebarAnimation=610;
 constexpr std::array labels{L"外观",L"分区规则",L"布局与快照",L"插件",L"快捷键",L"桌面页面",L"桌面整理",L"文件显示与引用",L"样式模板",L"界面主题"};
 constexpr std::array glyphs{L"\uE790",L"\uE8F1",L"\uE91B",L"\uE74C",L"\uE765",L"\uE7F4",L"\uE8A5",L"\uE8D2",L"\uE8A9",L"\uE790"};
 constexpr std::array keywords{
-    L"外观 颜色 配色 RGB 图标大小 标题字体 字体 透明度 毛玻璃 圆角 对齐 卷起",
+    L"外观 颜色 配色 RGB 图标大小 标题字体 字体 透明度 毛玻璃 圆角 对齐 卷起 折叠 收起",
     L"分区规则 扩展名 正则表达式 历史规则 规则名称 重命名",
     L"布局 快照 图片 搜索布局 恢复布局 导出配置 导入配置 分辨率",L"插件 搜索插件 配置位置 插件位置",L"快捷键 热键 Peek 开机启动 登录 自启动",
-    L"桌面页面 显示器 分辨率 页面数量 切换 滚轮 鼠标 拖动",
-    L"桌面整理 组合规则 满足条件 发送目标 移动文件 自动整理",L"文件显示 引用字体 实际文件 字体样式 图标染色",
+    L"桌面页面 显示器 分辨率 页面数量 切换 滚轮 鼠标 拖动 对齐摆放 网格",
+    L"桌面整理 组合规则 满足条件 发送目标 移动文件 自动整理",L"文件显示 引用字体 实际文件 字体样式 图标染色 缩略图",
     L"样式模板 保存样式 调用模板 DeskBox 初始样式",L"界面主题 设置配色 深色 浅色 明亮 石墨灰 自定义颜色"};
 const themes::Palette& palette=themes::Colors();
 int Scale(HWND window,int value) { return MulDiv(value,GetDpiForWindow(window),96); }
+std::wstring MarkFor(std::wstring_view query) {
+    const auto text = std::wstring(text::Trim(query));
+    if (text == L"折" || text == L"折叠" || text == L"收" || text == L"收起") return L"卷起";
+    return text;
+}
+void ShowMark(HWND window, const std::wstring& mark) {
+    if (const auto child = static_cast<HWND>(GetPropW(window, L"DeskFences.SettingsChild")))
+        ui::MarkSearch(child, mark);
+}
 void Fill(HDC dc,RECT rect,COLORREF color) {
     SetDCBrushColor(dc,color);
     FillRect(dc,&rect,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
@@ -43,6 +52,8 @@ struct Session {
     HFONT heading = nullptr;
     HFONT body = nullptr;
     HFONT icons = nullptr;
+    // What the open page highlights. "折叠" is not written on the page; the control says "卷起".
+    std::wstring mark;
 };
 struct ArchiveEntry { std::wstring name; std::vector<char> bytes; };
 constexpr std::array<std::wstring_view,9> categoryNames{
@@ -315,6 +326,7 @@ INT_PTR CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
         SendDlgItemMessageW(window,601,LB_SETCURSEL,0,0);
         SendDlgItemMessageW(window,601,LB_SETITEMHEIGHT,0,Scale(window,48));
         SendDlgItemMessageW(window,602,0x1501,TRUE,reinterpret_cast<LPARAM>(L"搜索设置"));
+        SetPropW(window, L"DeskFences.SearchMark", &session.mark);
         SendDlgItemMessageW(window,602,WM_SETFONT,reinterpret_cast<WPARAM>(session.body),TRUE);
         SendDlgItemMessageW(window,609,WM_SETFONT,reinterpret_cast<WPARAM>(session.body),TRUE);
         SendDlgItemMessageW(window,611,WM_SETFONT,reinterpret_cast<WPARAM>(session.body),TRUE);
@@ -373,6 +385,11 @@ INT_PTR CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_NCHITTEST) {
         POINT point{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
         ScreenToClient(window,&point);
+        // The whole top bar is the caption so the borderless window can be dragged. The search
+        // box and the buttons sit in that band; treating them as caption swallows every click,
+        // so the search box never gets focus and never receives what is typed.
+        const HWND under = ChildWindowFromPointEx(window, point, CWP_SKIPINVISIBLE);
+        if (under && under != window) return FALSE;
         if (point.y >= 0 && point.y < Scale(window,52)) {
             SetWindowLongPtrW(window,DWLP_MSGRESULT,HTCAPTION);
             return TRUE;
@@ -477,9 +494,13 @@ INT_PTR CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_COMMAND && LOWORD(wParam) == 602 && HIWORD(wParam) == EN_CHANGE) {
         wchar_t query[128]{};
         GetDlgItemTextW(window,602,query,128);
-        if (!query[0]) return TRUE;
+        const auto raw = std::wstring(text::Trim(query));
+        session->mark = MarkFor(raw);
+        ShowMark(window, session->mark);
+        if (raw.empty()) return TRUE;
         for (std::size_t index = 0; index < labels.size(); ++index) {
-            if (!text::ContainsFolded(keywords[index],query)) continue;
+            if (!text::ContainsFolded(keywords[index], raw) && !text::ContainsFolded(labels[index], raw)) continue;
+            if (static_cast<int>(index) == session->desired) break;
             SendDlgItemMessageW(window,601,LB_SETCURSEL,index,0);
             PostMessageW(window,WM_COMMAND,MAKEWPARAM(601,LBN_SELCHANGE),reinterpret_cast<LPARAM>(GetDlgItem(window,601)));
             break;

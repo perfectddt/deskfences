@@ -113,5 +113,9 @@ bool Save(const std::filesystem::path& layoutFile, const std::vector<Assignment>
 
 // `total`, when given, is every icon in the view, the unnamed ones included.
 bool ReadLive(std::vector<LiveIcon>& icons, int* total = nullptr);
+// Nearest point of the shell grid. `origin` is that grid's origin in the same coordinates as
+// `at` (the icon list's top-left). `work` only keeps the result inside one monitor. One origin
+// for every icon, so two of them cannot sit half a row apart.
+POINT SnapToGrid(POINT at, const RECT& work, int cellWidth, int cellHeight, POINT origin);
 bool MoveTo(const std::vector<Move>& moves);
 }

@@ -21,6 +21,8 @@ struct Options {
     bool pinned = false;
     bool snap = true;
     bool showIndex = true;
+    // Real desktop icons sit on the system grid. Off leaves a free arrangement alone.
+    bool iconAlign = false;
     // 0–8 are the corners and edges. 9 is the dragged position, stored as thousandths of the work area.
     unsigned indexAnchor = 1;
     unsigned indexX = 500;

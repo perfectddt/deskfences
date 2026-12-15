@@ -93,27 +93,42 @@ Icon Load(const Request& request) {
     if (request.pixels < 8 || request.pixels > 128) return {};
     IShellItemImageFactory* factory = nullptr;
     Icon precise;
+    bool thumbnail = false;
+    const auto adopt = [&](HBITMAP bitmap) {
+        const Bitmap color(bitmap);
+        if (!color) return;
+        BITMAP dimensions{};
+        if (!GetObjectW(color.get(), sizeof(dimensions), &dimensions) || dimensions.bmWidth <= 0 || dimensions.bmHeight <= 0) return;
+        const auto stride = ((dimensions.bmWidth + 15) / 16) * 2;
+        std::vector<BYTE> bits(static_cast<std::size_t>(stride) * dimensions.bmHeight, 0);
+        const Bitmap mask(CreateBitmap(dimensions.bmWidth, dimensions.bmHeight, 1, 1, bits.data()));
+        ICONINFO info{};
+        info.fIcon = TRUE;
+        info.hbmColor = color.get();
+        info.hbmMask = mask.get();
+        if (mask) precise.reset(CreateIconIndirect(&info));
+    };
     if (SUCCEEDED(SHCreateItemFromParsingName(request.path.c_str(), nullptr, IID_PPV_ARGS(&factory)))) {
         HBITMAP bitmap = nullptr;
-        const auto result = factory->GetImage({request.pixels, request.pixels}, SIIGBF_ICONONLY, &bitmap);
-        factory->Release();
-        const Bitmap color(bitmap);
-        if (SUCCEEDED(result) && color) {
-            BITMAP dimensions{};
-            if (GetObjectW(color.get(), sizeof(dimensions), &dimensions) && dimensions.bmWidth > 0 && dimensions.bmHeight > 0) {
-                const auto stride = ((dimensions.bmWidth + 15) / 16) * 2;
-                std::vector<BYTE> bits(static_cast<std::size_t>(stride) * dimensions.bmHeight, 0);
-                const Bitmap mask(CreateBitmap(dimensions.bmWidth, dimensions.bmHeight, 1, 1, bits.data()));
-                ICONINFO info{};
-                info.fIcon = TRUE;
-                info.hbmColor = color.get();
-                info.hbmMask = mask.get();
-                if (mask) precise.reset(CreateIconIndirect(&info));
-            }
+        if (request.thumbnail) {
+            const auto result = factory->GetImage({request.pixels, request.pixels},
+                static_cast<SIIGBF>(SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK), &bitmap);
+            if (SUCCEEDED(result)) adopt(bitmap);
+            else if (bitmap) DeleteObject(bitmap);
+            thumbnail = static_cast<bool>(precise);
         }
+        if (!precise) {
+            bitmap = nullptr;
+            const auto result = factory->GetImage({request.pixels, request.pixels}, SIIGBF_ICONONLY, &bitmap);
+            if (SUCCEEDED(result)) adopt(bitmap);
+            else if (bitmap) DeleteObject(bitmap);
+            thumbnail = false;
+        }
+        factory->Release();
     }
     if (precise) {
-        if (request.tint != layout::systemFenceColor) {
+        // A real thumbnail keeps its own colors. Tinting is only for the shell icon.
+        if (!thumbnail && request.tint != layout::systemFenceColor) {
             if (auto tinted = TintIcon(precise.get(), request.pixels, request.tint)) return tinted;
         }
         return precise;

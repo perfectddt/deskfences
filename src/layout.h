@@ -72,6 +72,8 @@ struct Appearance {
     bool previewPane = false;
     bool hideExtensions = false;
     bool compactItems = false;
+    // Pictures draw their own thumbnail instead of the shell icon. Off keeps every file an icon.
+    bool imageThumbnails = false;
     ItemStyle referenceStyle{RGB(156,166,184),systemFenceColor,13,false,false,{}};
     ItemStyle managedStyle;
     ItemStyle desktopStyle;

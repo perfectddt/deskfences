@@ -4,6 +4,7 @@
 #include <shlguid.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <commctrl.h>
 
 #include <algorithm>
 #include <fstream>
@@ -12,6 +13,12 @@
 #include <vector>
 
 namespace desktop {
+bool IsShellDesktop(HWND window) {
+    wchar_t name[32]{};
+    return window && GetClassNameW(window, name, 32) &&
+        (!lstrcmpW(name, L"WorkerW") || !lstrcmpW(name, L"Progman") ||
+         !lstrcmpW(name, L"SHELLDLL_DefView"));
+}
 namespace {
 struct DesktopSearch {
     DWORD explorerPid;
@@ -41,13 +48,6 @@ HWND FindHost() {
     }
     EnumWindows(FindDesktopView, reinterpret_cast<LPARAM>(&search));
     return search.host ? search.host : (IsWindowVisible(shell) ? shell : nullptr);
-}
-
-bool IsShellDesktop(HWND window) {
-    wchar_t name[32]{};
-    return window && GetClassNameW(window, name, 32) &&
-        (!lstrcmpW(name, L"WorkerW") || !lstrcmpW(name, L"Progman") ||
-         !lstrcmpW(name, L"SHELLDLL_DefView"));
 }
 
 HWND FindIconList() {
@@ -362,6 +362,37 @@ void SetIconSnap(bool enabled) {
     });
 }
 
+POINT IconGridSpacing() {
+    // GetSpacing is the cell Explorer uses for 对齐图标到网格. GetDefaultSpacing is the small-icon
+    // glyph (about 96 by 18 on this desktop). Snapping to that, or to the 90 it was replaced
+    // with, is exactly a half row: icons already sit on that finer step.
+    POINT spacing{};
+    WithDesktopFolder([&](IFolderView2& folder) {
+        POINT read{};
+        if (SUCCEEDED(folder.GetSpacing(&read)) && read.x >= 32 && read.y >= 32) spacing = read;
+        return true;
+    });
+    if (spacing.y < 32) {
+        if (const HWND list = FindIconList()) {
+            const LRESULT regular = SendMessageW(list, LVM_GETITEMSPACING, FALSE, 0);
+            const POINT read{static_cast<LONG>(LOWORD(regular)), static_cast<LONG>(HIWORD(regular))};
+            if (read.x >= 32 && read.y >= 32) spacing = read;
+        }
+    }
+    if (spacing.x < 32) spacing.x = std::max(GetSystemMetrics(SM_CXICONSPACING), 75);
+    if (spacing.y < 32) spacing.y = std::max(GetSystemMetrics(SM_CYICONSPACING), 75);
+    return spacing;
+}
+
+void SnapIconsToGrid() {
+    const HWND list = FindIconList();
+    if (!list) return;
+    // Arranging across processes does nothing on the Windows 11 desktop. Toggling the flag is
+    // what makes Explorer move the icons it already has onto its own rows and columns.
+    SetIconSnap(false);
+    SetIconSnap(true);
+}
+
 bool IconSnap() {
     bool snapped = false;
     WithDesktopFolder([&snapped](IFolderView2& folder) {
@@ -393,6 +424,25 @@ void HoldIconSnap(const std::filesystem::path& layoutFile) {
     std::ofstream output(file, std::ios::binary | std::ios::trunc);
     output << kept;
     SetIconSnap(false);
+}
+
+void NoteHeldIconSnap(const std::filesystem::path& layoutFile, bool enabled) {
+    if (layoutFile.empty()) return;
+    const auto file = IconArrangeFile(layoutFile);
+    std::string kept;
+    bool present = false;
+    {
+        std::ifstream input(file);
+        std::string line;
+        while (std::getline(input, line)) {
+            if (line == "snapHeld=1" || line == "snapHeld=0") present = true;
+            else if (!line.empty()) kept += line + "\n";
+        }
+    }
+    if (!present) return;
+    kept += enabled ? "snapHeld=1\n" : "snapHeld=0\n";
+    std::ofstream output(file, std::ios::binary | std::ios::trunc);
+    output << kept;
 }
 
 void ReleaseIconSnap(const std::filesystem::path& layoutFile) {

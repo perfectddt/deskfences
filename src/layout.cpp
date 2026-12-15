@@ -35,6 +35,7 @@ constexpr std::array headerShadeSignature{'D', 'F', 'L', 'L'};
 constexpr std::array rollupMotionSignature{'D', 'F', 'L', 'M'};
 constexpr std::array mirroredPagesSignature{'D', 'F', 'L', 'N'};
 constexpr std::array fenceTypeSignature{'D', 'F', 'L', 'O'};
+constexpr std::array thumbnailSignature{'D', 'F', 'L', 'P'};
 constexpr std::uint32_t maxPath = 32767;
 constexpr std::uintmax_t maxFileSize = 16 * 1024 * 1024;
 constexpr std::uintmax_t placementSize = sizeof(std::uint64_t) * 2 + sizeof(RECT) + sizeof(std::uint32_t);
@@ -120,7 +121,7 @@ bool ReadFence(std::istream& input, FenceState& state, bool hasFolder, bool hasR
                bool hasIcons, bool hasFade, bool hasMaterial, bool hasPresentation, bool hasView, bool hasExtendedView,
                bool hasManagedFolder, bool hasItemStyles, bool hasDesktopItems, bool hasSession,
                bool hasHeaderChrome, bool hasHeaderShade, bool hasRollupMotion, bool hasMirroredPages,
-               bool hasFenceType) {
+               bool hasFenceType, bool hasThumbnails) {
     std::uint32_t count{};
     if (!Read(input, state.bounds) || !ValidBounds(state.bounds) ||
         !Read(input, count) || count > maxReferences) {
@@ -201,11 +202,12 @@ bool ReadFence(std::istream& input, FenceState& state, bool hasFolder, bool hasR
             std::uint32_t options = 0;
             if (!Read(input, style.headerOpacity) || !Read(input, style.dividerWidth) ||
                 !Read(input, style.dividerColor) || !Read(input, style.itemView) ||
-                !Read(input, options) || (options & ~15u)) return false;
+                !Read(input, options) || (options & ~(hasThumbnails ? 31u : 15u))) return false;
             style.detailsPane = (options & 1) != 0;
             style.previewPane = (options & 2) != 0;
             style.hideExtensions = (options & 4) != 0;
             style.compactItems = (options & 8) != 0;
+            style.imageThumbnails = hasThumbnails && (options & 16) != 0;
         }
     }
     if (hasManagedFolder && (!ReadText(input,state.managedFolder,true) || !ValidManagedFolder(state.managedFolder))) return false;
@@ -319,7 +321,8 @@ std::optional<State> Load(const std::filesystem::path& file, Session& session) {
         return std::nullopt;
     }
     std::uint32_t count = 1;
-    const bool hasFenceType = header == fenceTypeSignature;
+    const bool hasThumbnails = header == thumbnailSignature;
+    const bool hasFenceType = hasThumbnails || header == fenceTypeSignature;
     const bool hasMirroredPages = hasFenceType || header == mirroredPagesSignature;
     const bool hasRollupMotion = hasMirroredPages || header == rollupMotionSignature;
     const bool hasHeaderShade = hasRollupMotion || header == headerShadeSignature;
@@ -360,7 +363,7 @@ std::optional<State> Load(const std::filesystem::path& file, Session& session) {
                        hasTabs, hasOrder, hasPage, hasPlacements, hasAppearance, hasIcons,
                        hasFade, hasMaterial, hasPresentation, hasView, hasExtendedView, hasManagedFolder,
                        hasItemStyles, hasDesktopItems, hasSession, hasHeaderChrome, hasHeaderShade,
-                       hasRollupMotion, hasMirroredPages, hasFenceType)) {
+                       hasRollupMotion, hasMirroredPages, hasFenceType, hasThumbnails)) {
             return std::nullopt;
         }
     }
@@ -483,7 +486,7 @@ bool Save(const std::filesystem::path& file, const State& state, const Session& 
     }
 
     return storage::WriteAtomically(file, [&state, session](std::ostream& output) {
-        output.write(fenceTypeSignature.data(), fenceTypeSignature.size());
+        output.write(thumbnailSignature.data(), thumbnailSignature.size());
         Write(output, static_cast<std::uint32_t>(state.size()));
         Write(output, static_cast<std::uint32_t>((session.fencesHidden ? 1 : 0) |
             (session.desktopMode ? 2 : 0) | (session.pinned ? 4 : 0)));
@@ -535,7 +538,7 @@ bool Save(const std::filesystem::path& file, const State& state, const Session& 
             Write(output, fence.appearance.itemView);
             Write(output, static_cast<std::uint32_t>((fence.appearance.detailsPane ? 1 : 0) |
                 (fence.appearance.previewPane ? 2 : 0) | (fence.appearance.hideExtensions ? 4 : 0) |
-                (fence.appearance.compactItems ? 8 : 0)));
+                (fence.appearance.compactItems ? 8 : 0) | (fence.appearance.imageThumbnails ? 16 : 0)));
             WriteText(output,fence.managedFolder);
             for (const auto* item : {&fence.appearance.referenceStyle,&fence.appearance.managedStyle}) {
                 Write(output,item->color);

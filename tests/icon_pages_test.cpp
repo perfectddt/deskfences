@@ -133,6 +133,13 @@ int main() {
         "piled homes were not given their own cells");
     // A desktop refresh brings the parked icons back onto the screen. Alignment turned
     // back on counts the same: it drags them there.
+    const RECT lattice{0, 0, 800, 600};
+    const POINT origin{10, 20};
+    const POINT onCell = iconpages::SnapToGrid({110, 210}, lattice, 100, 100, origin);
+    const POINT edge = iconpages::SnapToGrid({790, 590}, lattice, 100, 100, origin);
+    passed &= check(onCell.x == 110 && onCell.y == 220 && edge.x == 710 && edge.y == 520 &&
+        iconpages::SnapToGrid({0, 0}, lattice, 100, 100, origin).x == 10,
+        "a point between cells was not snapped onto the grid");
     passed &= check(!iconpages::Moved({34, 33, false, false}, 33) &&
         iconpages::Moved({34, 30, false, false}, 33) && iconpages::Moved({34, 33, true, false}, 33) &&
         iconpages::Moved({34, 33, false, true}, 33), "parked icons that came back were not noticed");

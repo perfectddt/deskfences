@@ -229,6 +229,19 @@ int main() {
         styled->front().appearance.desktopStyle.color == RGB(123,45,67) &&
         styled->front().desktopItems == changed.front().desktopItems &&
         styled->front().appearance.ruleMode == files::DropMode::Desktop,"Item styles and rule transfer mode must round-trip.");
+    changed.front().appearance.imageThumbnails = true;
+    const auto thumbnails = layout::Save(file, changed) ? layout::Load(file) : std::nullopt;
+    passed &= check(thumbnails && thumbnails->front().appearance.imageThumbnails,
+        "Image thumbnails must round-trip.");
+    changed.front().appearance.imageThumbnails = false;
+    passed &= check(layout::Save(file, changed), "Could not clear image thumbnails.");
+    {
+        std::fstream legacy(file, std::ios::binary | std::ios::in | std::ios::out);
+        legacy.write("DFLO", 4);
+    }
+    const auto withoutThumbnails = layout::Load(file);
+    passed &= check(withoutThumbnails && !withoutThumbnails->front().appearance.imageThumbnails,
+        "Older layouts keep icons instead of thumbnails.");
     changed = original;
     changed.resize(1);
     changed.front().paths.clear();

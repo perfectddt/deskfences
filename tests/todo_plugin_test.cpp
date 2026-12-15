@@ -276,7 +276,7 @@ int RowY(int visual) {
 }
 
 void DoubleClick(HWND view, int row = 0) {
-    SendMessageW(view, WM_LBUTTONDBLCLK, 0, MAKELPARAM(100, RowY(row)));
+    SendMessageW(view, WM_LBUTTONDBLCLK, 0, MAKELPARAM(180, RowY(row)));
 }
 
 void Swipe(HWND view, int row = 0) {
@@ -548,6 +548,12 @@ int main(int argc, char** argv) {
         SetWindowTextW(search, L"");
         InvalidateRect(view, nullptr, FALSE);
         UpdateWindow(view);
+        SendMessageW(view, WM_LBUTTONDOWN, 0, MAKELPARAM(46, RowY(1)));
+        SendMessageW(view, WM_LBUTTONUP, 0, MAKELPARAM(46, RowY(1)));
+        UpdateWindow(view);
+        Snapshot(view, L"tree-guides");
+        SendMessageW(view, WM_LBUTTONDOWN, 0, MAKELPARAM(46, RowY(1)));
+        SendMessageW(view, WM_LBUTTONUP, 0, MAKELPARAM(46, RowY(1)));
         WithDialog([&] { DoubleClick(view, 1); }, [&](HWND dialog) {
             Expect(Text(dialog, 4102) == L"子任务", "opening the level mark shows the child");
             SendMessageW(dialog, WM_COMMAND, IDCANCEL, 0);

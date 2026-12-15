@@ -11,9 +11,9 @@ namespace {
 std::filesystem::path File(const std::filesystem::path& layoutFile) {
     return layoutFile.parent_path() / (layoutFile.stem().native() + L"-pages.bin");
 }
-constexpr std::array<int, 5> controls{702,703,704,706,707};
-std::array<bool*, 5> Fields(Options& options) {
-    return {&options.enabled,&options.keyboard,&options.wheel,&options.chordDrag,&options.reveal};
+constexpr std::array<int, 6> controls{702,703,704,706,707,725};
+std::array<bool*, 6> Fields(Options& options) {
+    return {&options.enabled,&options.keyboard,&options.wheel,&options.chordDrag,&options.reveal,&options.iconAlign};
 }
 void Refresh(HWND dialog, Editor& editor) {
     const auto index = SendDlgItemMessageW(dialog,708,CB_GETCURSEL,0,0);
@@ -150,12 +150,12 @@ Options Load(const std::filesystem::path& layoutFile) {
     if (!input.read(reinterpret_cast<char*>(record.data()),sizeof(record)) ||
         (record[0] != 0x31504744 && record[0] != 0x32504744 && record[0] != 0x33504744 &&
          record[0] != 0x34504744 && record[0] != 0x35504744 && record[0] != 0x36504744 &&
-         record[0] != 0x37504744)) return {};
+         record[0] != 0x37504744 && record[0] != 0x38504744)) return {};
     Options options;
     for (std::size_t index = 1; index < record.size(); ++index) {
         unsigned limit = 1;
         if (index == 5 && record[0] == 0x35504744) limit = 7;
-        if (index == 5 && (record[0] == 0x36504744 || record[0] == 0x37504744)) limit = 15;
+        if (index == 5 && (record[0] == 0x36504744 || record[0] == 0x37504744 || record[0] == 0x38504744)) limit = 15;
         if (record[index] > limit) return {};
     }
     options.enabled = record[1];
@@ -163,11 +163,13 @@ Options Load(const std::filesystem::path& layoutFile) {
     options.wheel = record[3];
     options.chordDrag = record[0] == 0x31504744 || record[0] == 0x32504744 || record[4] != 0;
     options.reveal = record[6];
-    const bool current = record[0] == 0x35504744 || record[0] == 0x36504744 || record[0] == 0x37504744;
+    const bool current = record[0] == 0x35504744 || record[0] == 0x36504744 ||
+        record[0] == 0x37504744 || record[0] == 0x38504744;
     options.fencesHidden = current && (record[5] & 1) != 0;
     options.desktopMode = !current || (record[5] & 2) != 0;
     options.pinned = current && (record[5] & 4) != 0;
-    options.snap = (record[0] != 0x36504744 && record[0] != 0x37504744) || (record[5] & 8) != 0;
+    options.snap = (record[0] != 0x36504744 && record[0] != 0x37504744 && record[0] != 0x38504744) ||
+        (record[5] & 8) != 0;
     if (record[0] != 0x31504744) {
         unsigned count = 0;
         if (!input.read(reinterpret_cast<char*>(&count),sizeof(count)) || count > 128) return {};
@@ -181,7 +183,7 @@ Options Load(const std::filesystem::path& layoutFile) {
         }
     }
     if (record[0] == 0x34504744 || record[0] == 0x35504744 || record[0] == 0x36504744 ||
-        record[0] == 0x37504744) {
+        record[0] == 0x37504744 || record[0] == 0x38504744) {
         unsigned activeCount = 0;
         if (!input.read(reinterpret_cast<char*>(&activeCount),sizeof(activeCount)) || activeCount > 128) return {};
         for (unsigned index = 0; index < activeCount; ++index) {
@@ -193,7 +195,7 @@ Options Load(const std::filesystem::path& layoutFile) {
             options.active[display] = page;
         }
     }
-    if (record[0] == 0x37504744) {
+    if (record[0] == 0x37504744 || record[0] == 0x38504744) {
         unsigned show = 0, anchor = 0, x = 0, y = 0;
         if (!input.read(reinterpret_cast<char*>(&show),sizeof(show)) ||
             !input.read(reinterpret_cast<char*>(&anchor),sizeof(anchor)) ||
@@ -204,6 +206,11 @@ Options Load(const std::filesystem::path& layoutFile) {
         options.indexAnchor = anchor;
         options.indexX = x;
         options.indexY = y;
+        if (record[0] == 0x38504744) {
+            unsigned align = 0;
+            if (!input.read(reinterpret_cast<char*>(&align),sizeof(align)) || align > 1) return {};
+            options.iconAlign = align != 0;
+        }
     }
     return input.peek() == std::char_traits<char>::eof() ? options : Options{};
 }
@@ -212,7 +219,7 @@ bool Save(const std::filesystem::path& layoutFile, const Options& options) {
     return storage::WriteAtomically(File(layoutFile),[&](std::ostream& output) {
         const unsigned view = (options.fencesHidden ? 1u : 0u) | (options.desktopMode ? 2u : 0u) |
             (options.pinned ? 4u : 0u) | (options.snap ? 8u : 0u);
-        const std::array<unsigned,7> record{0x37504744,options.enabled,options.keyboard,options.wheel,
+        const std::array<unsigned,7> record{0x38504744,options.enabled,options.keyboard,options.wheel,
             options.chordDrag,view,options.reveal};
         output.write(reinterpret_cast<const char*>(record.data()),sizeof(record));
         const unsigned count = static_cast<unsigned>(options.counts.size());
@@ -235,6 +242,8 @@ bool Save(const std::filesystem::path& layoutFile, const Options& options) {
         output.write(reinterpret_cast<const char*>(&anchor),sizeof(anchor));
         output.write(reinterpret_cast<const char*>(&x),sizeof(x));
         output.write(reinterpret_cast<const char*>(&y),sizeof(y));
+        const unsigned align = options.iconAlign ? 1u : 0u;
+        output.write(reinterpret_cast<const char*>(&align),sizeof(align));
     });
 }
 void SyncCurrentPage(Editor& editor, HMONITOR monitor) {

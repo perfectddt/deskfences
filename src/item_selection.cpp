@@ -20,6 +20,9 @@ struct State {
     std::pair<int,int> previousRows{};
     int pressedItem = -1;
     bool selectOnRelease = false;
+    int clickedItem = -1;
+    POINT clickedAt{};
+    ULONGLONG clickedAtTime = 0;
 };
 void CancelItemPress(HWND list,State& state) {
     if (state.pressedItem < 0) return;
@@ -145,11 +148,23 @@ LRESULT CALLBACK Proc(HWND list,UINT message,WPARAM wParam,LPARAM lParam,UINT_PT
         }
         if (!ShellHosted(list)) SetFocus(list);
         if (hit >= 0) {
-            if (message == WM_LBUTTONDBLCLK) {
+            // A click the desktop host ate comes back as a second WM_LBUTTONDOWN, not a double-click.
+            const UINT dpi = GetDpiForWindow(list);
+            const bool repeated = message == WM_LBUTTONDOWN && state.clickedItem == hit &&
+                GetTickCount64() - state.clickedAtTime <= GetDoubleClickTime() &&
+                std::abs(point.x - state.clickedAt.x) <= GetSystemMetricsForDpi(SM_CXDOUBLECLK, dpi) &&
+                std::abs(point.y - state.clickedAt.y) <= GetSystemMetricsForDpi(SM_CYDOUBLECLK, dpi);
+            if (message == WM_LBUTTONDBLCLK || repeated) {
+                state.clickedItem = -1;
                 CancelItemPress(list,state);
                 Choose(list,hit,wParam);
-                PostMessageW(GetParent(list),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(list),LBN_DBLCLK),reinterpret_cast<LPARAM>(list));
+                // A posted command is dropped when this click is itself a posted replay of a click
+                // the desktop host ate. The fence is waiting on this call, so deliver it now.
+                SendMessageW(GetParent(list),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(list),LBN_DBLCLK),reinterpret_cast<LPARAM>(list));
             } else {
+                state.clickedItem = hit;
+                state.clickedAt = point;
+                state.clickedAtTime = GetTickCount64();
                 const bool keepGroup = state.geometry.dragItems && !(wParam & (MK_CONTROL | MK_SHIFT)) &&
                     SendMessageW(list,LB_GETSEL,hit,0) > 0 && SendMessageW(list,LB_GETSELCOUNT,0,0) > 1;
                 if (!keepGroup) Choose(list,hit,wParam);
@@ -174,6 +189,18 @@ LRESULT CALLBACK Proc(HWND list,UINT message,WPARAM wParam,LPARAM lParam,UINT_PT
             SetTimer(list,scrollTimer,40,nullptr);
             Notify(list);
         }
+        return 0;
+    }
+    // A list box only raises WM_CONTEXTMENU from a button the system delivered. A click the
+    // desktop host ate and posted back never does, so ask for the menu here. The press itself
+    // must not open it: the button is still down, and releasing it would close the menu at once.
+    if (message == WM_RBUTTONUP) {
+        const POINT point{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+        const auto viewport = state.geometry.viewport();
+        if (!PtInRect(&viewport,point)) return DefSubclassProc(list,message,wParam,lParam);
+        POINT screen = point;
+        ClientToScreen(list,&screen);
+        SendMessageW(GetParent(list),WM_CONTEXTMENU,reinterpret_cast<WPARAM>(list),MAKELPARAM(screen.x,screen.y));
         return 0;
     }
     if (message == WM_MOUSEMOVE && state.pressedItem >= 0 && GetCapture() == list && (wParam & MK_LBUTTON)) {

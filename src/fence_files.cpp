@@ -29,7 +29,9 @@ bool Contains(const std::filesystem::path& parent, const std::filesystem::path& 
 DWORD Effect(DWORD keys, DWORD allowed) {
     if (keys & MK_RBUTTON) return DROPEFFECT_NONE;
     if (ModeForKeys(keys) == DropMode::Folder) return allowed & DROPEFFECT_MOVE;
-    // Keep the source from deleting a file that already lives on the desktop.
+    // Keep the source from deleting a file that already lives on the desktop. A drag that only
+    // offers a move is one of those files coming back out of a fence, so let it through.
+    if ((allowed & DROPEFFECT_COPY) == 0 && (allowed & DROPEFFECT_MOVE)) return DROPEFFECT_MOVE;
     return (allowed & DROPEFFECT_COPY) ? DROPEFFECT_COPY : allowed & DROPEFFECT_LINK;
 }
 class Target final : public IDropTarget {

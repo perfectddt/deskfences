@@ -12,6 +12,8 @@ struct Request {
     int pixels;
     COLORREF tint;
     bool directory;
+    // A picture's own thumbnail. Off is the shell icon, and the two do not share a cache entry.
+    bool thumbnail = false;
 
     bool operator==(const Request&) const = default;
 };

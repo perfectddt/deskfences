@@ -58,8 +58,8 @@ std::optional<wallpaper::Image> CaptureDesktop(HWND owner) {
     wallpaper::Image image{std::max(1, static_cast<int>(width * scale)),
                            std::max(1, static_cast<int>(height * scale)), {}};
     image.pixels.resize(static_cast<std::size_t>(image.width) * image.height);
-    const HWND root = GetAncestor(owner, GA_ROOT);
-    const bool visible = IsWindowVisible(root);
+    const HWND root = owner ? GetAncestor(owner, GA_ROOT) : nullptr;
+    const bool visible = root && IsWindowVisible(root);
     if (visible) ShowWindow(root, SW_HIDE);
     DwmFlush();
     const HDC screen = GetDC(nullptr);
@@ -241,6 +241,108 @@ void Refresh(HWND dialog, Manager& manager, const std::filesystem::path& select 
     UpdatePreview(dialog, manager);
 }
 
+constexpr std::size_t snapshotLimit = 30;
+
+bool Digits(std::wstring_view text) {
+    return !text.empty() && std::all_of(text.begin(), text.end(), [](wchar_t ch) {
+        return ch >= L'0' && ch <= L'9';
+    });
+}
+
+bool DateText(std::wstring_view text) {
+    return text.size() == 10 && text[4] == L'-' && text[7] == L'-' &&
+        Digits(text.substr(0, 4)) && Digits(text.substr(5, 2)) && Digits(text.substr(8, 2));
+}
+
+bool ClockText(std::wstring_view text) {
+    return text.size() == 8 && text[2] == L'-' && text[5] == L'-' &&
+        Digits(text.substr(0, 2)) && Digits(text.substr(3, 2)) && Digits(text.substr(6, 2));
+}
+
+// Names the program fills in itself. Anything else was typed or renamed by the user.
+bool GeneratedName(std::wstring_view name) {
+    constexpr std::wstring_view daily = L"每日 ";
+    constexpr std::wstring_view change = L"变动 ";
+    constexpr std::wstring_view recovery = L"恢复前 ";
+    if (name.size() == daily.size() + 10 && name.starts_with(daily) && DateText(name.substr(daily.size())))
+        return true;
+    if (name.size() == change.size() + 19 && name.starts_with(change) &&
+        DateText(name.substr(change.size(), 10)) && name[change.size() + 10] == L' ' &&
+        ClockText(name.substr(change.size() + 11)))
+        return true;
+    if (name.size() == 19 && name[10] == L'_' && DateText(name.substr(0, 10)) && ClockText(name.substr(11)))
+        return true;
+    if (!name.starts_with(recovery) || name.size() < recovery.size() + 21 || name[recovery.size() + 19] != L'-')
+        return false;
+    const auto body = name.substr(recovery.size());
+    if (body[4] != L'-' || body[7] != L'-' || body[10] != L'_' || body[13] != L'-' || body[16] != L'-' ||
+        !DateText(body.substr(0, 10)) || !ClockText(body.substr(11, 8)))
+        return false;
+    const auto extra = body.substr(20);
+    const auto split = extra.find(L'-');
+    return split == extra.npos ? Digits(extra)
+        : split > 0 && Digits(extra.substr(0, split)) && Digits(extra.substr(split + 1));
+}
+
+std::filesystem::path KeepFile(std::filesystem::path file) {
+    return file.replace_extension(L".keep");
+}
+
+bool PreferKeep(const std::filesystem::path& file) {
+    std::error_code error;
+    if (std::filesystem::exists(KeepFile(file), error) && !error) return true;
+    auto stem = file.stem().native();
+    if (stem.starts_with(prefix)) stem.erase(0, prefix.size());
+    return !GeneratedName(stem);
+}
+
+void RemoveSnapshot(const std::filesystem::path& file) {
+    std::error_code error;
+    std::filesystem::remove(file, error);
+    std::filesystem::remove(ImageFile(file), error);
+    std::filesystem::remove(KeepFile(file), error);
+}
+
+// Keep thirty in total. Renamed snapshots, and any name the user chose, stay
+// until the generated copies are gone. `spare` is the file just written.
+void PruneSnapshots(const std::filesystem::path& layoutFile, const std::filesystem::path* spare = nullptr) {
+    struct Item {
+        std::filesystem::path file;
+        std::filesystem::file_time_type modified{};
+        bool named = false;
+    };
+    std::vector<Item> files;
+    std::error_code error;
+    for (std::filesystem::directory_iterator item(Directory(layoutFile), error), end;
+         !error && item != end; item.increment(error)) {
+        if (item->path().extension() != L".bin" || !item->path().stem().native().starts_with(prefix)) continue;
+        std::error_code timeError;
+        files.push_back({item->path(), item->last_write_time(timeError), PreferKeep(item->path())});
+    }
+    std::sort(files.begin(), files.end(), [](const Item& left, const Item& right) {
+        if (left.named != right.named) return !left.named;
+        return left.modified < right.modified;
+    });
+    for (std::size_t index = 0; files.size() > snapshotLimit && index < files.size();) {
+        if (spare && files[index].file.filename() == spare->filename()) {
+            ++index;
+            continue;
+        }
+        RemoveSnapshot(files[index].file);
+        files.erase(files.begin() + static_cast<std::ptrdiff_t>(index));
+    }
+}
+
+void MarkRenamed(const std::filesystem::path& from, const std::filesystem::path& to) {
+    std::error_code error;
+    const auto previous = KeepFile(from);
+    const auto next = KeepFile(to);
+    if (std::filesystem::exists(previous, error) && !error) std::filesystem::rename(previous, next, error);
+    if (!std::filesystem::exists(next, error)) {
+        std::ofstream created(next, std::ios::binary | std::ios::trunc);
+    }
+}
+
 void SaveCurrent(HWND dialog, Manager& manager) {
     std::array<wchar_t, maxName + 1> name{};
     GetDlgItemTextW(dialog, IDC_SNAPSHOT_NAME, name.data(), static_cast<int>(name.size()));
@@ -262,6 +364,7 @@ void SaveCurrent(HWND dialog, Manager& manager) {
         pictured ? L"已保存布局与屏幕图片。" : L"布局已保存，图片保存失败。");
     if (saved) {
         if (!pictured) std::filesystem::remove(ImageFile(*file),error);
+        PruneSnapshots(manager.layoutFile, &*file);
         manager.thumbnails.erase(*file);
         SetDlgItemTextW(dialog,IDC_SNAPSHOT_SEARCH,L"");
         Refresh(dialog, manager, *file);
@@ -300,6 +403,7 @@ void RenameSelected(HWND dialog, Manager& manager) {
         SetDlgItemTextW(dialog,IDC_SNAPSHOT_STATUS,L"无法重命名快照。");
         return;
     }
+    MarkRenamed(original, *target);
     manager.thumbnails.erase(original);
     SetDlgItemTextW(dialog,IDC_SNAPSHOT_SEARCH,L"");
     Refresh(dialog,manager,*target);
@@ -384,6 +488,7 @@ INT_PTR CALLBACK ManagerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lP
         const auto automation = LoadAutomation(manager->layoutFile);
         CheckDlgButton(dialog, IDC_SNAPSHOT_DAILY, automation.daily ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(dialog, IDC_SNAPSHOT_CHANGE, automation.onChange ? BST_CHECKED : BST_UNCHECKED);
+        PruneSnapshots(manager->layoutFile);
         Refresh(dialog, *manager);
         return TRUE;
     }
@@ -472,6 +577,7 @@ INT_PTR CALLBACK ManagerProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lP
             const bool removed = std::filesystem::remove(entry->file, error);
             if (removed) {
                 std::filesystem::remove(ImageFile(entry->file),error);
+                std::filesystem::remove(KeepFile(entry->file),error);
                 manager->thumbnails.erase(entry->file);
             }
             SetDlgItemTextW(dialog, IDC_SNAPSHOT_STATUS, removed ? L"已删除快照。" : L"无法删除快照。");
@@ -495,6 +601,15 @@ std::optional<std::filesystem::path> FileForName(const std::filesystem::path& la
     return Directory(layoutFile) / (std::wstring(prefix) + std::wstring(name) + L".bin");
 }
 
+// Manual saves store a screen copy beside the layout. Recovery and automatic saves
+// have to do the same, or the manager has nothing to draw.
+void RememberPicture(const std::filesystem::path& file) {
+    std::error_code error;
+    if (const auto picture = CaptureDesktop(nullptr)) {
+        if (!SaveImage(file, *picture)) std::filesystem::remove(ImageFile(file), error);
+    }
+}
+
 bool SaveRecovery(const std::filesystem::path& layoutFile, const layout::State& state) {
     const auto label = L"恢复前 " + Timestamp(true);
     for (unsigned attempt = 0; attempt < 10; ++attempt) {
@@ -502,7 +617,10 @@ bool SaveRecovery(const std::filesystem::path& layoutFile, const layout::State& 
         std::error_code error;
         if (!file) return false;
         if (!std::filesystem::exists(*file, error)) {
-            return !error && layout::Save(*file, state);
+            if (error || !layout::Save(*file, state)) return false;
+            RememberPicture(*file);
+            PruneSnapshots(layoutFile, &*file);
+            return true;
         }
     }
     return false;
@@ -513,25 +631,6 @@ std::filesystem::path AutomationFile(const std::filesystem::path& layoutFile) {
     return layoutFile.parent_path() / (layoutFile.stem().native() + L"-snapshot-auto.txt");
 }
 
-void PruneAutomatic(const std::filesystem::path& layoutFile, std::wstring_view kind, std::size_t keep) {
-    const auto directory = layoutFile.parent_path() / (layoutFile.stem().native() + L"-snapshots");
-    const auto needle = L"snapshot-" + std::wstring(kind);
-    std::vector<std::filesystem::directory_entry> files;
-    std::error_code error;
-    for (std::filesystem::directory_iterator item(directory, error), end; !error && item != end; item.increment(error)) {
-        if (item->path().extension() == L".bin" && item->path().filename().native().starts_with(needle))
-            files.push_back(*item);
-    }
-    std::sort(files.begin(), files.end(), [](const auto& left, const auto& right) {
-        std::error_code timeError;
-        return left.last_write_time(timeError) > right.last_write_time(timeError);
-    });
-    for (std::size_t index = keep; index < files.size(); ++index) {
-        std::filesystem::remove(files[index].path(), error);
-        auto image = files[index].path();
-        std::filesystem::remove(image.replace_extension(L".bmp"), error);
-    }
-}
 }
 
 Automation LoadAutomation(const std::filesystem::path& layoutFile) {
@@ -560,10 +659,13 @@ bool SaveAutomatic(const std::filesystem::path& layoutFile, const layout::State&
     const auto file = FileForName(layoutFile, name);
     if (!file) return false;
     std::error_code error;
-    if (std::filesystem::exists(*file, error)) return !error;
+    if (std::filesystem::exists(*file, error)) {
+        if (!error) PruneSnapshots(layoutFile);
+        return !error;
+    }
     if (!layout::Save(*file, state)) return false;
-    if (name.starts_with(L"变动")) PruneAutomatic(layoutFile, L"变动", 30);
-    if (name.starts_with(L"每日")) PruneAutomatic(layoutFile, L"每日", 30);
+    RememberPicture(*file);
+    PruneSnapshots(layoutFile, &*file);
     return true;
 }
 

@@ -12,6 +12,7 @@ HWND FindHost();
 HWND FindIconList();
 // The shell window Show Desktop keeps on screen (the view that owns the icons, or its host).
 HWND DesktopSurface();
+bool IsShellDesktop(HWND window);
 void PlaceAboveHost(HWND host, std::span<const HWND> windows, bool redraw = true);
 bool CoveredByDesktop(HWND host, HWND window);
 // True when a sibling icon view is painted above this desktop-hosted window.
@@ -42,8 +43,15 @@ bool SaveIconAutoArrange(const std::filesystem::path& layoutFile, bool enabled);
 // remembers the previous value; Release puts that value back.
 void HoldIconSnap(const std::filesystem::path& layoutFile);
 void ReleaseIconSnap(const std::filesystem::path& layoutFile);
+// Updates a hold that is already recorded. Does not create one or change the live flag.
+void NoteHeldIconSnap(const std::filesystem::path& layoutFile, bool enabled);
 bool IconSnap();
 void SetIconSnap(bool enabled);
+// The shell's snap cell, in pixels. Not the smaller list-view spacing, which lands icons
+// halfway between the rows Windows draws.
+POINT IconGridSpacing();
+// Moves icons that are already placed onto the shell grid. The flag alone does not.
+void SnapIconsToGrid();
 
 struct ShellFolder {
     std::wstring name;

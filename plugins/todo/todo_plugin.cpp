@@ -496,6 +496,36 @@ RECT CheckBox(const View& view, int visual);
 RECT TwistyRect(const View& view, int visual, const RECT& card);
 RECT LevelRect(const View& view, const RECT& box);
 
+int RowDepth(const View& view, int visual) {
+    if (visual < 0 || static_cast<std::size_t>(visual) >= view.depthOf.size()) return 0;
+    return view.depthOf[static_cast<std::size_t>(visual)];
+}
+
+// A vertical bar in the indent, like an Org guide. It lines up with the parent's + and runs
+// through every row still under that parent, including the gap between cards.
+void DrawTreeGuides(const View& view, HDC dc, const RECT& content, const RECT& card,
+                    int visual, int row, int rowHeight) {
+    const int depth = RowDepth(view, visual);
+    const int next = RowDepth(view, visual + 1);
+    if (depth == 0 && next <= depth) return;
+    const int slotTop = content.top + row * rowHeight;
+    const int slotBottom = slotTop + rowHeight;
+    const COLORREF guide = Mix(view.host.ink, view.host.body, 46);
+    SetDCBrushColor(dc, guide);
+    SetDCPenColor(dc, guide);
+    const int thick = std::max(1, Scale(view, 2));
+    const int mid = (card.top + card.bottom) / 2;
+    const auto line = [&](int level, int top, int bottom) {
+        if (bottom <= top) return;
+        // Centered on that level's +/-, so the bar drops out of the parent mark to its children.
+        const int x = card.left + Scale(view, 12) + level * Scale(view, 20) + Scale(view, 7);
+        Rectangle(dc, x, top, x + thick, bottom);
+    };
+    for (int level = 0; level < depth; ++level)
+        line(level, slotTop, next > level ? slotBottom : mid);
+    if (next > depth) line(depth, mid + Scale(view, 8), slotBottom);
+}
+
 void Paint(View& view, HDC dc) {
     RECT client{};
     GetClientRect(view.window, &client);
@@ -545,6 +575,7 @@ void Paint(View& view, HDC dc) {
         const int bar = chosen ? Scale(view, 6) : Scale(view, 4);
         Rectangle(dc, card.left + Scale(view, 4), card.top + Scale(view, 6),
                   card.left + Scale(view, 4) + bar, card.bottom - Scale(view, 6));
+        DrawTreeGuides(view, dc, content, card, visual, row, rowHeight);
         const RECT box = CheckBox(view, visual);
         SetDCPenColor(dc, ink);
         SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
@@ -619,8 +650,7 @@ RECT RowCard(const View& view, int visual) {
 }
 
 int RowIndent(const View& view, int visual) {
-    if (visual < 0 || static_cast<std::size_t>(visual) >= view.depthOf.size()) return 0;
-    return view.depthOf[static_cast<std::size_t>(visual)] * Scale(view, 14);
+    return RowDepth(view, visual) * Scale(view, 20);
 }
 
 bool RowBranch(const View& view, int visual) {

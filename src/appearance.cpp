@@ -198,6 +198,7 @@ INT_PTR CALLBACK ItemsProc(HWND dialog,UINT message,WPARAM wParam,LPARAM paramet
         SendDlgItemMessageW(dialog,813,EM_SETLIMITTEXT,7,0);
         SendDlgItemMessageW(dialog,814,EM_SETLIMITTEXT,LF_FACESIZE-1,0);
         ShowItemStyle(dialog,editor);
+        CheckDlgButton(dialog,836,editor.style.imageThumbnails ? BST_CHECKED : BST_UNCHECKED);
         return TRUE;
     }
     auto* editor = reinterpret_cast<ItemEditor*>(GetWindowLongPtrW(dialog,DWLP_USER));
@@ -246,6 +247,7 @@ INT_PTR CALLBACK ItemsProc(HWND dialog,UINT message,WPARAM wParam,LPARAM paramet
         return TRUE;
     }
     if (command == IDOK && ReadItemStyle(dialog,*editor)) {
+        editor->style.imageThumbnails = IsDlgButtonChecked(dialog,836) == BST_CHECKED;
         editor->result = editor->style;
         EndDialog(dialog,IDOK);
         return TRUE;

@@ -6,6 +6,7 @@
 #include <shobjidl.h>
 
 #include <algorithm>
+#include <cmath>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -129,6 +130,25 @@ std::wstring NameOf(IShellFolder& folder, PCUITEMID_CHILD child) {
 }
 }
 
+POINT SnapToGrid(POINT at, const RECT& work, int cellWidth, int cellHeight, POINT origin) {
+    cellWidth = std::max(cellWidth, 32);
+    cellHeight = std::max(cellHeight, 32);
+    if (work.right - work.left < cellWidth || work.bottom - work.top < cellHeight) return at;
+    const auto cell = [](LONG value, LONG originValue, int step) {
+        const double count = static_cast<double>(value - originValue) / step;
+        return originValue + static_cast<LONG>(std::llround(count)) * step;
+    };
+    POINT snapped{cell(at.x, origin.x, cellWidth), cell(at.y, origin.y, cellHeight)};
+    const auto nudge = [](LONG value, LONG low, LONG high, int step) {
+        if (value < low) value += ((low - value + step - 1) / step) * step;
+        if (value > high) value -= ((value - high + step - 1) / step) * step;
+        return value;
+    };
+    snapped.x = nudge(snapped.x, work.left, work.right - 1, cellWidth);
+    snapped.y = nudge(snapped.y, work.top, work.bottom - 1, cellHeight);
+    return snapped;
+}
+
 ArrangeResult Arrange(std::vector<Assignment> saved, const std::vector<LiveIcon>& live,
     const std::map<std::uint64_t, std::uint32_t>& showing, const Screen& screen,
     const std::vector<std::wstring>& keepVisible, const std::vector<std::wstring>& parked,
@@ -151,6 +171,11 @@ ArrangeResult Arrange(std::vector<Assignment> saved, const std::vector<LiveIcon>
             if ((stray || !on || Piled(live, icon.id, icon.at, keepVisible)) &&
                 !SameSpot(icon.at, found->home))
                 result.moves.push_back({icon.id, found->home});
+            else if (on && !SameSpot(icon.at, found->home)) {
+                // The user moved this icon while its page was showing. Keep the spot they left it on.
+                found->home = icon.at;
+                result.changed = true;
+            }
             continue;
         }
         result.parked.push_back(icon.id);

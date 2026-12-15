@@ -56,14 +56,37 @@ LRESULT CALLBACK Messages(HWND window,UINT message,WPARAM wParam,LPARAM lParam,U
     const auto& context=*reinterpret_cast<const Context*>(data);
     if(message==WM_INITMENUPOPUP || message==WM_DRAWITEM || message==WM_MEASUREITEM || message==WM_MENUCHAR) {
         LRESULT result=0;
-        if(context.third && SUCCEEDED(context.third->HandleMenuMsg2(message,wParam,lParam,&result))) return result;
-        if(!context.third && context.second && SUCCEEDED(context.second->HandleMenuMsg(message,wParam,lParam))) return 0;
+        if(context.third && SUCCEEDED(context.third->HandleMenuMsg2(message,wParam,lParam,&result))) {
+            // The shell often returns 0 after filling the struct. Returning that leaves the item
+            // with no size, so the menu is invisible. A still-empty row gets a normal menu height.
+            if(message==WM_MEASUREITEM) {
+                auto* measure=reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+                if(measure && measure->itemHeight==0) {
+                    measure->itemHeight=static_cast<UINT>(GetSystemMetrics(SM_CYMENU));
+                    if(measure->itemWidth<160) measure->itemWidth=160;
+                }
+                return TRUE;
+            }
+            if(message==WM_DRAWITEM) return TRUE;
+            return result;
+        }
+        if(!context.third && context.second && SUCCEEDED(context.second->HandleMenuMsg(message,wParam,lParam))) {
+            if(message==WM_MEASUREITEM) {
+                auto* measure=reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+                if(measure && measure->itemHeight==0) {
+                    measure->itemHeight=static_cast<UINT>(GetSystemMetrics(SM_CYMENU));
+                    if(measure->itemWidth<160) measure->itemWidth=160;
+                }
+                return TRUE;
+            }
+            return message==WM_DRAWITEM ? TRUE : 0;
+        }
     }
     if(message==WM_NCDESTROY) RemoveWindowSubclass(window,Messages,id);
     return DefSubclassProc(window,message,wParam,lParam);
 }
 }
-bool Show(HWND owner,std::vector<std::wstring>& paths,POINT point) {
+bool Show(HWND owner,std::vector<std::wstring>& paths,POINT point,bool extended) {
     if (paths.empty()) return false;
     std::vector<PIDLIST_ABSOLUTE> ids;
     for (const auto& path : paths) {
@@ -106,24 +129,66 @@ bool Show(HWND owner,std::vector<std::wstring>& paths,POINT point) {
     if (parent) parent->Release();
     if(!menu) {for (const auto item : ids) CoTaskMemFree(item); return false;}
     HMENU popup=CreatePopupMenu();
-    const auto result=popup ? menu->QueryContextMenu(popup,0,1,0x6fff,CMF_NORMAL | CMF_CANRENAME):E_OUTOFMEMORY;
+    const UINT flags = CMF_NORMAL | CMF_CANRENAME | (extended ? CMF_EXTENDEDVERBS : 0);
+    auto result=popup ? menu->QueryContextMenu(popup,0,1,0x6fff,flags):E_OUTOFMEMORY;
+    // Shift asks for the extended verbs. On Windows 11 that query can fail after filling nothing
+    // usable, while the ordinary query still returns the classic menu.
+    if(popup && FAILED(result) && extended) {
+        DestroyMenu(popup);
+        popup=CreatePopupMenu();
+        result=popup ? menu->QueryContextMenu(popup,0,1,0x6fff,CMF_NORMAL | CMF_CANRENAME):E_OUTOFMEMORY;
+    }
     Context context;
     menu->QueryInterface(IID_PPV_ARGS(&context.third));
     if(!context.third) menu->QueryInterface(IID_PPV_ARGS(&context.second));
     if(SUCCEEDED(result)) {
-        SetWindowSubclass(owner,Messages,73,reinterpret_cast<DWORD_PTR>(&context));
-        // Activating a desktop child raises the icon view over every fence.
+        // The fence is a child of the desktop. Windows 11 will not let it become foreground, and
+        // TrackPopupMenu then returns without showing anything. A visible top-level window can.
+        // The shell paints its items into whichever window owns the menu, so that window has to
+        // forward the drawing messages too.
+        static bool registered = false;
+        if (!registered) {
+            WNDCLASSW windowClass{};
+            windowClass.lpfnWndProc = DefWindowProcW;
+            windowClass.hInstance = GetModuleHandleW(nullptr);
+            windowClass.lpszClassName = L"DeskFences.MenuOwner";
+            registered = RegisterClassW(&windowClass) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+        }
+        // No WS_EX_NOACTIVATE: that style cannot become foreground, and Windows 11 then
+        // closes TrackPopupMenu before anything is drawn. The click already belongs to this
+        // process, so SetForegroundWindow is allowed; the Alt tap is only the fallback.
+        const HWND holder = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"DeskFences.MenuOwner",
+            L"", WS_POPUP, point.x, point.y, 1, 1, nullptr, nullptr,
+            GetModuleHandleW(nullptr), nullptr);
+        const HWND menuOwner = holder ? holder : owner;
+        if (holder) ShowWindow(holder, SW_SHOWNA);
         const HWND foreground = GetForegroundWindow();
         const DWORD foregroundThread = GetWindowThreadProcessId(foreground, nullptr);
         const DWORD current = GetCurrentThreadId();
-        const bool hosted = GetParent(owner) != nullptr;
-        const bool attached = hosted && foregroundThread && foregroundThread != current &&
+        const bool attached = foregroundThread && foregroundThread != current &&
             AttachThreadInput(current, foregroundThread, TRUE);
-        if (!hosted) SetForegroundWindow(owner);
-        const auto action=TrackPopupMenu(popup,TPM_RETURNCMD|TPM_RIGHTBUTTON,point.x,point.y,0,owner,nullptr);
-        PostMessageW(owner,WM_NULL,0,0);
+        SetWindowSubclass(menuOwner,Messages,73,reinterpret_cast<DWORD_PTR>(&context));
+        SetForegroundWindow(menuOwner);
+        if (GetForegroundWindow() != menuOwner) {
+            INPUT taps[2]{};
+            taps[0].type = INPUT_KEYBOARD;
+            taps[0].ki.wVk = VK_MENU;
+            taps[1].type = INPUT_KEYBOARD;
+            taps[1].ki.wVk = VK_MENU;
+            taps[1].ki.dwFlags = KEYEVENTF_KEYUP;
+            SendInput(2, taps, sizeof(INPUT));
+            SetForegroundWindow(menuOwner);
+        }
+        // A right-button release still sitting in the queue is otherwise the click that
+        // dismisses the menu, so it never appears. Left button only, after that release.
+        MSG pending{};
+        while (PeekMessageW(&pending, nullptr, WM_RBUTTONUP, WM_RBUTTONUP, PM_REMOVE)) {}
+        while (PeekMessageW(&pending, nullptr, WM_CANCELMODE, WM_CANCELMODE, PM_REMOVE)) {}
+        const auto action=TrackPopupMenu(popup,TPM_RETURNCMD|TPM_LEFTALIGN,point.x,point.y,0,menuOwner,nullptr);
+        PostMessageW(menuOwner,WM_NULL,0,0);
         if (attached) AttachThreadInput(current, foregroundThread, FALSE);
-        RemoveWindowSubclass(owner,Messages,73);
+        RemoveWindowSubclass(menuOwner,Messages,73);
+        if (holder) DestroyWindow(holder);
         if(action) {
             wchar_t verb[80]{};
             menu->GetCommandString(action-1,GCS_VERBW,nullptr,reinterpret_cast<LPSTR>(verb),80);
@@ -151,9 +216,9 @@ bool Show(HWND owner,std::vector<std::wstring>& paths,POINT point) {
     for (const auto item : ids) CoTaskMemFree(item);
     return SUCCEEDED(result);
 }
-bool Show(HWND owner,std::wstring& path,POINT point) {
+bool Show(HWND owner,std::wstring& path,POINT point,bool extended) {
     std::vector<std::wstring> paths{path};
-    const bool shown = Show(owner,paths,point);
+    const bool shown = Show(owner,paths,point,extended);
     path = std::move(paths.front());
     return shown;
 }
