@@ -159,7 +159,25 @@ int main() {
                "default and last placement round trip, and older settings skip plain headlines");
         withImages.plainHeadlines = true;
         const auto plain = todo::ParseSettings(todo::SerializeSettings(withImages));
-        Expect(plain && plain->plainHeadlines, "plain headlines round trip");
+        Expect(plain && plain->plainHeadlines && plain->fileFont == todo::kDefaultFileFont && !plain->fileBold &&
+               !plain->hasFileColor && plain->titleFont.empty() && !plain->titleBold,
+               "plain headlines round trip, and a file name stays SimHei until it is styled");
+        withImages.titleFont = L"微软雅黑";
+        withImages.titleBold = true;
+        withImages.hasTitleColor = true;
+        withImages.titleColor = RGB(20, 30, 40);
+        withImages.fileFont = L"黑体";
+        withImages.fileBold = false;
+        withImages.hasFileColor = true;
+        withImages.fileColor = RGB(140, 140, 140);
+        const auto styled = todo::ParseSettings(todo::SerializeSettings(withImages));
+        Expect(styled && styled->titleFont == L"微软雅黑" && styled->titleBold && styled->hasTitleColor &&
+               styled->titleColor == RGB(20, 30, 40) && styled->fileFont == L"黑体" && !styled->fileBold &&
+               styled->hasFileColor && styled->fileColor == RGB(140, 140, 140),
+               "title and file name styles round trip");
+        const auto unstyled = todo::ParseSettings(text);
+        Expect(unstyled && unstyled->fileFont == todo::kDefaultFileFont && !unstyled->hasFileColor &&
+               unstyled->titleFont.empty(), "older settings keep the gray SimHei file name");
         int level = 0;
         std::wstring title;
         Expect(todo::ParsePlaceParent(placed->lastParent, level, title) && level == 1 && title == L"今天",

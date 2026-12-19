@@ -151,6 +151,10 @@ constexpr UINT_PTR showDesktopTimer = 17;
 constexpr UINT_PTR iconPlaceTimer = 18;
 constexpr UINT_PTR iconDragSettleTimer = 21;
 constexpr UINT_PTR iconParkTimer = 22;
+// How often icons are looked for under a fence. A new file, a desktop refresh, or Explorer
+// arranging the icons itself can put one there between the moves DeskFences makes itself.
+constexpr UINT_PTR iconFenceTimer = 23;
+constexpr UINT iconFencePoll = 1500;
 // How often the parked icons are looked at. A desktop refresh brings them back, and
 // they should not stay for long.
 constexpr UINT iconParkPoll = 500;
@@ -200,6 +204,10 @@ struct Fence {
     std::vector<HMONITOR> displayTargets;
     int firstGridRow = 0;
     int gridDragOffset = -1;
+    // An item being moved to a new place inside the fence: the row it comes from and the row it
+    // is over. `reorderOver < 0` means nothing is being moved.
+    int reorderFrom = -1;
+    int reorderOver = -1;
     RECT sidePane{};
     RECT detailsHeader{};
     std::wstring panePath;
@@ -393,6 +401,9 @@ struct Application {
     std::vector<iconpages::LiveIcon> pageSelection;
     std::vector<iconpages::Move> pageIconSettle;
     int pageIconSettleLeft = 0;
+    // Every icon where it was when a drag started. A drop that lands on one of these sends the
+    // dragged icon back, and an icon the shell shoved off its spot is put back here.
+    std::vector<iconpages::LiveIcon> pageIconAtPress;
     // Icons the last arrange found on a page that is not showing.
     std::vector<std::wstring> pageIconsParked;
     // Every icon on the desktop as the last arrange read it, and when that was.
@@ -638,6 +649,8 @@ void ShowFenceAtDesktopDepth(Fence& fence);
 void PlaceFenceIcons(Fence& fence);
 
 void RefreshFenceFolder(Fence& fence);
+
+void ClearIconsFromFences(Application& app);
 
 bool UsesDesktopIcons(const Fence& fence) {
     return fence.useDesktopIcons && fence.portalRoot.empty() && fence.managedFolder.empty() && !TodoFence(fence);
@@ -1744,6 +1757,20 @@ void PaintGrid(Fence& fence, HDC dc) {
         if (SendMessageW(fence.list,LB_GETSEL,index,0) > 0) item.itemState |= ODS_SELECTED;
         if (caret == index && GetFocus() == fence.list) item.itemState |= ODS_FOCUS;
         DrawFenceItem(fence, item, true);
+        // The item being moved about the fence is shown faded where it started.
+        if (fence.reorderOver >= 0 && index == fence.reorderFrom)
+            PaintFill(dc, item.rcItem, BlendColor(fence.bodyColor, fence.backgroundText, 28));
+    }
+    if (fence.reorderOver >= 0) {
+        // The moved item will go in front of the one the pointer is over, or after the last one
+        // when the pointer is on its right half. Items run left to right, then down, so the mark is
+        // an upright line on the left edge of that item, and on the right edge of the last one.
+        const int over = fence.reorderOver;
+        const bool end = over >= grid.items;
+        RECT place = grid.Item(std::clamp(end ? over - 1 : over, 0, std::max(0, grid.items - 1)), fence.firstGridRow);
+        const LONG x = end ? place.right - 3 : place.left;
+        RECT line{x, place.top + ScaleForFence(fence, 6), x + 3, place.bottom - ScaleForFence(fence, 6)};
+        PaintFill(dc, line, GetSysColor(COLOR_HIGHLIGHT));
     }
 }
 
@@ -1890,8 +1917,118 @@ std::optional<LRESULT> GridMessage(Fence& fence, UINT message, WPARAM wParam, LP
     return std::nullopt;
 }
 
-void RenameFenceItem(Fence& fence);
-void DeleteFenceItems(Fence& fence);
+// An item dragged about inside its own fence changes its place instead of leaving. The fence
+// asks the selection for the pointer and keeps the place it is over, so that both the list and
+// the grid can show it.
+std::optional<std::wstring> ReadItem(HWND list, LRESULT index);
+void DropFenceItem(Fence& fence);
+bool CanReorder(const Fence& fence) {
+    return !TodoFence(fence) && fence.portalRoot.empty() && fence.appearance.sortBy == layout::SortBy::None;
+}
+
+// Where an item dropped with the pointer at (x,y), in list-client pixels, would go: in front of
+// the item the pointer is on, or behind the last one when it is on that one's right half.
+// The count itself means the end, and -1 that the pointer has left the list.
+int ReorderRow(const Fence& fence, int x, int y) {
+    RECT client{};
+    GetClientRect(fence.list, &client);
+    client.right -= ScaleForFence(fence, 10);
+    if (x < 0 || x >= client.right || y < 0 || y >= client.bottom) return -1;
+    const int count = static_cast<int>(SendMessageW(fence.list, LB_GETCOUNT, 0, 0));
+    int at = 0;
+    bool pastHalf = false;
+    if (!GridView(fence)) {
+        const int height = std::max(1, RowHeight(fence));
+        at = std::min(y / height, std::max(0, count - 1));
+        pastHalf = y % height >= height / 2;
+    } else {
+        const auto grid = MeasureGrid(fence);
+        int column = 0;
+        while (column + 1 < grid.columns && x >= grid.Edge(column + 1)) ++column;
+        at = std::min((fence.firstGridRow + y / grid.height) * grid.columns + column, std::max(0, count - 1));
+        // Right of the last column of a row is still that item: the next one is down a row.
+        pastHalf = x >= grid.Edge(column) + (grid.Edge(column + 1) - grid.Edge(column)) / 2;
+    }
+    return pastHalf && at == count - 1 ? count : at;
+}
+
+// `index >= 0`: may this item, pulled to (x,y), stay in the fence? The drag is taken over only
+// while the pointer is over another item of the same fence. -1 reports where the pointer is,
+// and -2 means the move was given up.
+bool MoveFenceItem(Fence& fence, int index, int x, int y) {
+    if (!CanReorder(fence)) return false;
+    if (index == -2) {
+        if (fence.reorderOver >= 0) {
+            fence.reorderFrom = fence.reorderOver = -1;
+            InvalidateRect(fence.list, nullptr, FALSE);
+        }
+        return true;
+    }
+    const int over = ReorderRow(fence, x, y);
+    if (index == -3) {
+        // Released: the item goes where the pointer is, if that is a place in the fence.
+        fence.reorderOver = over;
+        DropFenceItem(fence);
+        return true;
+    }
+    if (index < 0) {
+        // Still inside: show the place under the pointer. Outside: the item is dragged out.
+        if (over < 0) {
+            if (fence.reorderOver >= 0) {
+                fence.reorderFrom = fence.reorderOver = -1;
+                InvalidateRect(fence.list, nullptr, FALSE);
+            }
+            return false;
+        }
+        if (over != fence.reorderOver) {
+            fence.reorderOver = over;
+            InvalidateRect(fence.list, nullptr, FALSE);
+        }
+        return true;
+    }
+    const int count = static_cast<int>(SendMessageW(fence.list, LB_GETCOUNT, 0, 0));
+    // Only one item has a place of its own to change; several go together, and leave together.
+    if (count < 2 || selection::Indices(fence.list).size() != 1) return false;
+    // Outside the list on the first move: the item leaves the fence instead of changing place.
+    if (over < 0) return false;
+    fence.reorderFrom = index;
+    fence.reorderOver = over;
+    InvalidateRect(fence.list, nullptr, FALSE);
+    return true;
+}
+
+// Puts the moved item at the place it was released over, and keeps the list's order as the
+// fence's own.
+void DropFenceItem(Fence& fence) {
+    const int from = fence.reorderFrom, over = fence.reorderOver;
+    fence.reorderFrom = fence.reorderOver = -1;
+    if (from < 0 || over < 0) return;
+    const int count = static_cast<int>(SendMessageW(fence.list, LB_GETCOUNT, 0, 0));
+    if (from >= count || over > count || from == over) { InvalidateRect(fence.list, nullptr, FALSE); return; }
+    std::vector<std::wstring> text;
+    for (int index = 0; index < count; ++index) text.push_back(ReadItem(fence.list, index).value_or(L""));
+    const auto moving = text[from];
+    text.erase(text.begin() + from);
+    // The item goes in front of the one the pointer was released over. With the item itself
+    // taken out first, that one has moved up a place when it came after.
+    const int target = over > from ? over - 1 : over;
+    text.insert(text.begin() + target, moving);
+    // The saved order is the items' reference numbers (see CaptureLayout), so they are given out
+    // again in row order. Only their relative order matters; the fence's next number is moved
+    // past them so a later arrival cannot sort between two of these.
+    fence.nextReference = std::max(fence.nextReference, static_cast<std::size_t>(count));
+    SendMessageW(fence.list, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(fence.list, LB_RESETCONTENT, 0, 0);
+    for (int index = 0; index < count; ++index) {
+        SendMessageW(fence.list, LB_INSERTSTRING, index, reinterpret_cast<LPARAM>(text[index].c_str()));
+        SendMessageW(fence.list, LB_SETITEMDATA, index, index);
+    }
+    SendMessageW(fence.list, LB_SETCURSEL, target, 0);
+    SendMessageW(fence.list, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(fence.list, nullptr, FALSE);
+    SaveChanges(fence);
+    UpdateSidePane(fence);
+}
 
 void DecodeMouseActivate(WPARAM wParam, LPARAM lParam, UINT& mouse, WPARAM& hit) {
     mouse = 0;
@@ -2062,6 +2199,62 @@ void FinishDesktopMove(Fence& fence, HWND window, bool cancel) {
         UnionRect(&vacated, &vacated, &bounds);
         RepaintDesktopArea(GetParent(window), vacated);
     }
+    // The fence now covers a new part of the desktop. An icon under it has to step aside.
+    ClearIconsFromFences(fence.app);
+}
+
+struct Fence* keyFence = nullptr;
+HWND keyFenceWindow = nullptr;
+
+// Keys go to the window in front, and a fence on the desktop is never that: it is a child of
+// the desktop and is not activated by a click. So the click leaves a top-level window the
+// size of a pixel in front instead, which hands the keys it gets to the fence. Delete and F2
+// act on what the fence's list has selected. The window goes away as soon as it loses the
+// focus, so nothing else is kept from taking the foreground.
+LRESULT CALLBACK KeyRelay(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_KEYDOWN:
+        // The fence owns the selection the keys act on, so it decides what they mean.
+        if (keyFence && !keyFence->closing) SendMessageW(keyFence->window, WM_KEYDOWN, wParam, lParam);
+        return 0;
+    case WM_KILLFOCUS:
+        // A relay left over from an earlier click is destroyed here as well. Only the live one
+        // takes the fence with it.
+        if (keyFenceWindow == window) {
+            keyFence = nullptr;
+            keyFenceWindow = nullptr;
+        }
+        DestroyWindow(window);
+        return 0;
+    case WM_NCDESTROY:
+        keyFenceWindow = nullptr;
+        return 0;
+    default:
+        return DefWindowProcW(window, message, wParam, lParam);
+    }
+}
+
+void TakeFenceKeys(Fence& fence) {
+    static bool registered = false;
+    static constexpr wchar_t className[] = L"DeskFences.KeyRelay";
+    if (!registered) {
+        WNDCLASSW windowClass{};
+        windowClass.lpfnWndProc = KeyRelay;
+        windowClass.hInstance = fence.app.instance;
+        windowClass.lpszClassName = className;
+        registered = RegisterClassW(&windowClass) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    }
+    if (!registered) return;
+    // A second click moves the one relay instead of stacking up another.
+    if (keyFenceWindow) DestroyWindow(keyFenceWindow);
+    const HWND relay = CreateWindowExW(WS_EX_TOOLWINDOW, className, L"", WS_POPUP,
+        0, 0, 1, 1, nullptr, nullptr, fence.app.instance, nullptr);
+    if (!relay) return;
+    keyFence = &fence;
+    keyFenceWindow = relay;
+    ShowWindow(relay, SW_SHOWNOACTIVATE);
+    SetForegroundWindow(relay);
+    SetFocus(relay);
 }
 
 void PostClientClick(HWND window, UINT mouse) {
@@ -2110,6 +2303,7 @@ LRESULT CALLBACK FadeChild(HWND window, UINT message, WPARAM wParam, LPARAM lPar
             WPARAM hit = HTCLIENT;
             DecodeMouseActivate(wParam, lParam, mouse, hit);
             PromoteDesktopDoubleClick(window, mouse);
+            if (mouse == WM_LBUTTONDOWN) TakeFenceKeys(fence);
             if (mouse) PostClientClick(window, mouse);
             return MA_NOACTIVATEANDEAT;
         }
@@ -2204,11 +2398,6 @@ LRESULT CALLBACK FadeChild(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         PaintSurface(fence, reinterpret_cast<HDC>(wParam), window, rect, fence.bodyColor);
         return TRUE;
     }
-    if (message == WM_KEYDOWN && window == fence.list && (wParam == VK_F2 || wParam == VK_DELETE)) {
-        if (wParam == VK_F2) RenameFenceItem(fence);
-        else DeleteFenceItems(fence);
-        return 0;
-    }
     if (message == WM_NCDESTROY) {
         if (fence.fade.tracked == window) fence.fade.tracked = nullptr;
         RemoveWindowSubclass(window, FadeChild, identifier);
@@ -2217,8 +2406,10 @@ LRESULT CALLBACK FadeChild(HWND window, UINT message, WPARAM wParam, LPARAM lPar
 }
 
 void DragFenceItems(Fence& fence);
+void RemoveFenceItem(Fence& fence, const std::wstring& path);
 void RenameFenceItem(Fence& fence);
 void DeleteFenceItems(Fence& fence);
+bool MoveFenceItem(Fence& fence, int index, int x, int y);
 
 void TrackFadeChild(Fence& fence, HWND window) {
     if (!window) return;
@@ -2249,7 +2440,8 @@ void TrackFadeChild(Fence& fence, HWND window) {
         [&fence](int direction) {
             SendMessageW(fence.list,WM_VSCROLL,direction < 0 ? SB_LINEUP : SB_LINEDOWN,0);
         },
-        [&fence] { DragFenceItems(fence); }});
+        [&fence] { DragFenceItems(fence); },
+        [&fence](int index, int x, int y) { return MoveFenceItem(fence, index, x, y); }});
 }
 
 bool ApplyFenceAppearance(Fence& fence, const layout::Appearance& style) {
@@ -3385,8 +3577,9 @@ void SelectDesktopPage(Application& app, HMONITOR monitor, std::uint32_t page) {
     SetActivePage(app, monitor, page);
     if (app.pageEditor) pages::SyncCurrentPage(*app.pageEditor,monitor);
     if (app.pageOptions.reveal) app.fencesHidden = false;
-    RefreshVisibleFences(app);
+    // Park the other page before the new page's fences appear, or its icons paint on this one.
     ApplyIconPages(app);
+    RefreshVisibleFences(app);
     pages::ShowIndicator(app.instance,monitor,page,PageCount(app,monitor),app.pageOptions,app.layoutFile);
 }
 
@@ -3412,9 +3605,13 @@ iconpages::Screen IconScreen() {
     return screen;
 }
 
+void ArrangeDesktopIconsNow(Application& app);
+
 void ApplyIconPages(Application& app) {
     if (!app.tray || (!app.pageOptions.enabled && app.iconPages.empty())) return;
-    PostMessageW(app.tray, arrangeDesktopIcons, 0, 0);
+    // Posted, the other page stays on screen until the message runs. Move the icons before
+    // the caller returns to the pump, so a page change does not paint them first.
+    ArrangeDesktopIconsNow(app);
 }
 
 void HoldIconPositions(Application& app) {
@@ -3459,6 +3656,7 @@ RECT WorkOf(const Application& app, POINT at) {
 struct IconLattice {
     POINT spacing{};
     POINT origin{};
+    POINT margin{};
 };
 
 IconLattice ReadIconLattice() {
@@ -3467,11 +3665,18 @@ IconLattice ReadIconLattice() {
     // Positions come back in screen coordinates. The shell grid starts at the icon list, not at
     // each monitor's work-area corner, or a second monitor's icons land between the rows.
     if (const HWND list = desktop::FindIconList()) ClientToScreen(list, &lattice.origin);
+    const int image = desktop::IconImageSize();
+    // The glyph is centered in the column and drawn past the stored point. On this desktop the
+    // top of the glyph sits below that point, so only the left edge is pulled in, and only by
+    // the overhang. A whole cell would leave a gap and put the icon on the next column.
+    if (image > 0 && lattice.spacing.x > image)
+        lattice.margin.x = std::min<LONG>((lattice.spacing.x - image) / 2, 24);
     return lattice;
 }
 
 POINT GridPoint(const Application& app, POINT at, const IconLattice& lattice) {
-    return iconpages::SnapToGrid(at, WorkOf(app, at), lattice.spacing.x, lattice.spacing.y, lattice.origin);
+    return iconpages::SnapToGrid(at, WorkOf(app, at), lattice.spacing.x, lattice.spacing.y,
+        lattice.origin, lattice.margin);
 }
 
 POINT GridPoint(const Application& app, POINT at) {
@@ -3572,6 +3777,7 @@ void QueueIconSettle(Application& app, const std::vector<iconpages::Move>& moves
 }
 
 void ArrangeDesktopIconsNow(Application& app) {
+    if (app.pageIconDropPending) return;
     if (!app.pageOptions.enabled && app.iconPages.empty()) return;
     std::vector<iconpages::LiveIcon> live;
     if (!iconpages::ReadLive(live, &app.pageIconTotal)) return;
@@ -3599,6 +3805,8 @@ void ArrangeDesktopIconsNow(Application& app) {
                 page == app.displayPages.end() ? 0u : page->second});
         }
         const bool seed = !app.iconPagesSeeded;
+        // A file deleted since still has a home here, and would keep a real icon off that cell.
+        if (iconpages::ForgetMissing(app.iconPages, live, fences)) changed = true;
         if (iconpages::Adopt(app.iconPages, live, fences, monitors, screen.area, seed)) changed = true;
         const POINT cell = app.pageOptions.iconAlign ? desktop::IconGridSpacing()
             : POINT{std::max(GetSystemMetrics(SM_CXICONSPACING), 32),
@@ -3606,12 +3814,26 @@ void ArrangeDesktopIconsNow(Application& app) {
         if (iconpages::Separate(app.iconPages, fences, monitors, cell.x, cell.y)) changed = true;
         if (!live.empty()) app.iconPagesSeeded = true;
     }
+    const bool tracking = app.pageOptions.enabled;
     auto arranged = iconpages::Arrange(app.iconPages, live, app.displayPages, screen, fences,
-        app.pageIconsParked, !app.pageOptions.enabled);
+        app.pageIconsParked, !tracking, !tracking);
     // Rewriting the live copy and letting Arrange adopt it saved the cell as home and never
     // moved the icon, so a drop stayed on the half row. Move the real icon, and remember that spot.
-    if (app.pageOptions.iconAlign) {
-        const IconLattice lattice = ReadIconLattice();
+    const IconLattice lattice = ReadIconLattice();
+    // Alignment snaps onto the grid. With it off, a home already on the screen edge still has to
+    // slide in, or the next arrange puts the icon back where the glyph is clipped.
+    if (app.pageOptions.iconAlign || lattice.margin.x > 0 || lattice.margin.y > 0) {
+        const bool align = app.pageOptions.iconAlign;
+        const auto aimed = [&](POINT at) {
+            if (align) return GridPoint(app, at, lattice);
+            const RECT work = WorkOf(app, at);
+            if (work.right <= work.left || work.bottom <= work.top) return at;
+            if (lattice.margin.x > 0 && at.x >= work.left && at.x < work.left + lattice.margin.x)
+                at.x = std::min(work.left + lattice.margin.x, work.right - 1);
+            if (lattice.margin.y > 0 && at.y >= work.top && at.y < work.top + lattice.margin.y)
+                at.y = std::min(work.top + lattice.margin.y, work.bottom - 1);
+            return at;
+        };
         const auto blocked = [&](const std::wstring& id) {
             return std::any_of(fences.begin(), fences.end(),
                 [&](const std::wstring& fenceId) { return SameIconId(fenceId, id); });
@@ -3632,17 +3854,35 @@ void ArrangeDesktopIconsNow(Application& app) {
             found->home = cell;
             arranged.changed = true;
         };
+        // Cells an icon already sits on are taken first, so snapping someone else onto that
+        // cell cannot push them off it.
+        std::vector<POINT> taken;
+        const auto claimCell = [&](POINT cell) {
+            if (std::any_of(taken.begin(), taken.end(), [&](POINT spot) {
+                    return spot.x == cell.x && spot.y == cell.y; })) return false;
+            taken.push_back(cell);
+            return true;
+        };
+        const auto moving = [&](const std::wstring& id) {
+            return std::any_of(arranged.moves.begin(), arranged.moves.end(),
+                [&](const iconpages::Move& move) { return SameIconId(move.id, id); });
+        };
+        for (const auto& icon : live) {
+            if (icon.id.empty() || blocked(icon.id) || wasParked(icon.id) || off(icon.at) || moving(icon.id)) continue;
+            const POINT cell = aimed(icon.at);
+            if (cell.x == icon.at.x && cell.y == icon.at.y) claimCell(cell);
+        }
         for (auto& move : arranged.moves) {
             if (off(move.at)) continue;
-            move.at = GridPoint(app, move.at, lattice);
+            const POINT cell = aimed(move.at);
+            if (!claimCell(cell)) continue;
+            move.at = cell;
             remember(move.id, move.at);
         }
         for (const auto& icon : live) {
-            if (icon.id.empty() || blocked(icon.id) || wasParked(icon.id) || off(icon.at)) continue;
-            if (std::any_of(arranged.moves.begin(), arranged.moves.end(),
-                    [&](const iconpages::Move& move) { return SameIconId(move.id, icon.id); })) continue;
-            const POINT cell = GridPoint(app, icon.at, lattice);
-            if (cell.x == icon.at.x && cell.y == icon.at.y) continue;
+            if (icon.id.empty() || blocked(icon.id) || wasParked(icon.id) || off(icon.at) || moving(icon.id)) continue;
+            const POINT cell = aimed(icon.at);
+            if ((cell.x == icon.at.x && cell.y == icon.at.y) || !claimCell(cell)) continue;
             arranged.moves.push_back({icon.id, cell});
             remember(icon.id, cell);
         }
@@ -3683,6 +3923,47 @@ void ArrangeDesktopIconsNow(Application& app) {
     }
 }
 
+// A fence hides whatever the desktop drew under it, so no icon may stay there. Every icon
+// whose cell meets a fence that is showing moves to the nearest free cell. An icon that
+// belongs to a fence (desktop-icon mode) is that fence's own and stays. The same pass pulls
+// up an icon whose glyph hangs past the work area, behind the taskbar: the shell lets its
+// grid run below the taskbar. Called when a fence has been moved or sized, after a drop,
+// and when the layout is arranged.
+void ClearIconsFromFences(Application& app) {
+    std::vector<RECT> covered;
+    for (const auto& fence : app.fences) {
+        if (!KeepFenceVisible(*fence) || !IsWindow(fence->window) || !IsWindowVisible(fence->window)) continue;
+        RECT bounds{};
+        if (GetWindowRect(fence->window, &bounds) && bounds.right > bounds.left && bounds.bottom > bounds.top)
+            covered.push_back(bounds);
+    }
+    std::vector<iconpages::LiveIcon> live;
+    if (!iconpages::ReadLive(live)) return;
+    const auto screen = IconScreen().area;
+    const auto fences = FenceIconIds(app);
+    const IconLattice lattice = ReadIconLattice();
+    std::vector<iconpages::Move> moves;
+    for (const auto& display : app.topology.displays) {
+        std::vector<POINT> taken;
+        const auto moved = iconpages::ClearOf(live, covered, display.work, lattice.spacing.x, lattice.spacing.y,
+            lattice.origin, lattice.margin, fences, taken);
+        moves.insert(moves.end(), moved.begin(), moved.end());
+    }
+    if (moves.empty()) return;
+    iconpages::MoveTo(moves);
+    // The page bookkeeping keeps the spot each icon is at, so it is told where they went.
+    if (app.pageOptions.enabled) {
+        bool changed = false;
+        for (const auto& move : moves) {
+            const auto monitor = MonitorFromPoint(move.at, MONITOR_DEFAULTTONULL);
+            const auto identity = DisplayIdentity(app, monitor);
+            if (iconpages::Claim(app.iconPages, {{move.id, move.at, true}}, fences, identity, ActivePage(app, monitor))) changed = true;
+        }
+        if (changed) iconpages::Save(app.layoutFile, app.iconPages);
+    }
+    app.pageIconArrangedAt = GetTickCount64();
+}
+
 // A desktop refresh makes the shell lay the icons out again, the parked ones included,
 // and alignment turned back on (Explorer starting again, the desktop's View menu) drags
 // them onto the first column. The arrange parks them again. A list with fewer icons
@@ -3690,7 +3971,7 @@ void ArrangeDesktopIconsNow(Application& app) {
 // the home it had, so that waits.
 void CheckParkedIcons(Application& app) {
     // The shell moves the icons a moment after they are arranged.
-    if (app.pageIconDrag || GetTickCount64() - app.pageIconArrangedAt < 600) return;
+    if (app.pageIconDrag || app.pageIconDropPending || GetTickCount64() - app.pageIconArrangedAt < 600) return;
     iconpages::Spots spots;
     if (!iconpages::ReadSpots(IconScreen().area, spots)) return;
     const auto now = GetTickCount64();
@@ -3767,9 +4048,22 @@ int NoteIconEdge(Application& app, POINT point) {
 }
 
 void ArmIconDrag(Application& app) {
-    if (!app.pageLeftHeld || !app.pageOptions.enabled || app.pageIconDropPending) return;
+    if (!app.pageOptions.enabled) {
+        app.pageIconDropPending = false;
+        return;
+    }
+    // The press is posted here, and the button can already be up. A drag that was armed still
+    // has its drop queued; a press that never found an icon has to stop blocking arrange.
+    if (!app.pageLeftHeld) {
+        if (!app.pageIconDrag) app.pageIconDropPending = false;
+        return;
+    }
+    if (app.pageIconDrag) return;
     std::vector<iconpages::LiveIcon> live;
-    if (!iconpages::ReadLive(live)) return;
+    if (!iconpages::ReadLive(live)) {
+        app.pageIconDropPending = false;
+        return;
+    }
     // The shell's grid cell, which is not square. The system metrics report a square one
     // that stops short of the lower part of the label.
     SIZE cell{GetSystemMetrics(SM_CXICONSPACING), GetSystemMetrics(SM_CYICONSPACING)};
@@ -3788,13 +4082,19 @@ void ArmIconDrag(Application& app) {
             break;
         }
     }
-    if (!hit) return;
+    if (!hit) {
+        app.pageIconDropPending = false;
+        return;
+    }
     const auto fences = FenceIconIds(app);
     const auto blocked = [&](const std::wstring& id) {
         return std::any_of(fences.begin(), fences.end(),
             [&](const std::wstring& fence) { return SameIconId(fence, id); });
     };
-    if (blocked(hit->id)) return;
+    if (blocked(hit->id)) {
+        app.pageIconDropPending = false;
+        return;
+    }
     app.pageCarried.clear();
     const auto add = [&](const iconpages::LiveIcon& icon) {
         if (icon.id.empty() || blocked(icon.id)) return;
@@ -3806,6 +4106,8 @@ void ArmIconDrag(Application& app) {
     if (hit->selected)
         for (const auto& icon : live) if (icon.selected) add(icon);
     app.pageIconDrag = !app.pageCarried.empty();
+    if (app.pageIconDrag) app.pageIconAtPress = std::move(live);
+    else app.pageIconDropPending = false;
     POINT cursor{};
     if (!app.pageIconDrag || !GetCursorPos(&cursor)) return;
     const int edge = NoteIconEdge(app, cursor);
@@ -3832,13 +4134,18 @@ void CarryIconDrag(Application& app, bool next) {
 }
 
 void DropIconDrag(Application& app) {
-    app.pageIconDropPending = false;
     app.pageIconDrag = false;
-    if (!app.pageIconCarried || app.pageCarried.empty()) {
+    const auto clearDrag = [&] {
+        app.pageIconDropPending = false;
         app.pageCarried.clear();
+        app.pageIconAtPress.clear();
         app.pageIconCarried = false;
+    };
+    if (app.pageCarried.empty()) {
+        clearDrag();
         return;
     }
+    const bool switched = app.pageIconCarried;
     const POINT cursor = app.pageIconDropAt;
     const POINT delta{cursor.x - app.pageIconDragStart.x, cursor.y - app.pageIconDragStart.y};
     const HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
@@ -3848,27 +4155,93 @@ void DropIconDrag(Application& app) {
     if (GetMonitorInfoW(monitor, &info)) work = info.rcWork;
     const auto display = DisplayIdentity(app, monitor);
     const unsigned page = ActivePage(app, monitor);
-    std::vector<iconpages::LiveIcon> claim;
-    std::vector<iconpages::Move> moves;
-    claim.reserve(app.pageCarried.size());
+    const auto screen = IconScreen();
+    const auto onScreen = [&](POINT at) {
+        return at.x >= screen.area.left && at.x < screen.area.right &&
+            at.y >= screen.area.top && at.y < screen.area.bottom;
+    };
+    std::vector<iconpages::LiveIcon> now;
+    iconpages::ReadLive(now);
+    const auto liveAt = [&](const std::wstring& id, POINT fallback) {
+        for (const auto& icon : now) if (SameIconId(icon.id, id) && onScreen(icon.at)) return icon.at;
+        return fallback;
+    };
+    std::vector<iconpages::LiveIcon> dropped;
+    dropped.reserve(app.pageCarried.size());
+    const IconLattice lattice = ReadIconLattice();
+    // Clamp to the glyph, not just the grid point: the glyph hangs below and to the left of
+    // its point, so a point on the work area's edge leaves half the icon behind the taskbar.
+    const LONG glyphX = std::max<LONG>(lattice.spacing.x / 2, lattice.margin.x);
+    const LONG glyphY = std::max<LONG>(lattice.spacing.y - std::max<LONG>(lattice.spacing.y / 6, 8), 8);
     for (const auto& icon : app.pageCarried) {
         POINT home{icon.origin.x + delta.x, icon.origin.y + delta.y};
-        if (work.right > work.left + 96 && work.bottom > work.top + 96) {
-            home.x = std::clamp(home.x, work.left + 8, work.right - 48);
-            home.y = std::clamp(home.y, work.top + 8, work.bottom - 48);
+        if (!switched) home = liveAt(icon.id, home);
+        else if (work.right - work.left >= glyphX && work.bottom - work.top >= glyphY) {
+            home.x = std::clamp(home.x, work.left + lattice.margin.x, work.right - (glyphX - lattice.margin.x));
+            home.y = std::clamp(home.y, work.top, work.bottom - glyphY);
         }
-        if (app.pageOptions.iconAlign) home = GridPoint(app, home);
-        claim.push_back({icon.id, home, true});
-        moves.push_back({icon.id, home});
+        if (app.pageOptions.iconAlign) home = GridPoint(app, home, lattice);
+        dropped.push_back({icon.id, home, true});
     }
-    if (display) iconpages::Claim(app.iconPages, claim, FenceIconIds(app), display, page);
-    iconpages::Save(app.layoutFile, app.iconPages);
-    HoldIconPositions(app);
-    iconpages::MoveTo(moves);
-    if (app.tray) QueueIconSettle(app, moves);
-    else ReleaseIconPositions(app);
-    app.pageCarried.clear();
-    app.pageIconCarried = false;
+    // Where each icon should stay. On the page the drag started, that is the spot it was picked
+    // up from. After a page change, the icons of the page underneath are at their saved homes
+    // (the press snapshot still has them parked), and the dragged ones return to where they were.
+    std::vector<iconpages::LiveIcon> pressed;
+    const auto carried = [&](const std::wstring& id) {
+        return std::any_of(app.pageCarried.begin(), app.pageCarried.end(),
+            [&](const CarriedIcon& icon) { return SameIconId(icon.id, id); });
+    };
+    for (const auto& icon : app.pageCarried) pressed.push_back({icon.id, icon.origin, true});
+    if (switched || app.pageIconAtPress.empty()) {
+        for (const auto& item : app.iconPages) {
+            if (item.display != display || item.page != page || carried(item.id) || !onScreen(item.home)) continue;
+            pressed.push_back({item.id, item.home, false});
+        }
+    } else {
+        for (const auto& icon : app.pageIconAtPress) {
+            if (icon.id.empty() || carried(icon.id) || !onScreen(icon.at)) continue;
+            pressed.push_back(icon);
+        }
+    }
+    const auto fences = FenceIconIds(app);
+    const auto back = iconpages::SettleDrop(pressed, dropped, now, fences, screen.area,
+        lattice.spacing.x, lattice.spacing.y, lattice.origin);
+    std::vector<iconpages::LiveIcon> claim;
+    bool changed = false;
+    std::vector<iconpages::Move> moves;
+    for (auto& icon : dropped) {
+        for (const auto& item : back) if (SameIconId(item.id, icon.id)) icon.at = item.at;
+        claim.push_back(icon);
+        bool seen = false;
+        POINT at{};
+        for (const auto& live : now) if (SameIconId(live.id, icon.id)) { at = live.at; seen = true; break; }
+        if (!seen || at.x != icon.at.x || at.y != icon.at.y) moves.push_back({icon.id, icon.at});
+    }
+    for (const auto& item : back) {
+        if (std::any_of(dropped.begin(), dropped.end(),
+                [&](const iconpages::LiveIcon& icon) { return SameIconId(icon.id, item.id); })) continue;
+        moves.push_back({item.id, item.at});
+        if (!display) continue;
+        for (auto& saved : app.iconPages) {
+            if (!SameIconId(saved.id, item.id) || saved.display != display || saved.page != page) continue;
+            if (saved.home.x == item.at.x && saved.home.y == item.at.y) break;
+            saved.home = item.at;
+            changed = true;
+            break;
+        }
+    }
+    if (display && iconpages::Claim(app.iconPages, claim, fences, display, page)) changed = true;
+    if (changed) iconpages::Save(app.layoutFile, app.iconPages);
+    if (!moves.empty()) {
+        HoldIconPositions(app);
+        iconpages::MoveTo(moves);
+        app.pageIconArrangedAt = GetTickCount64();
+        if (app.tray) QueueIconSettle(app, moves);
+        else ReleaseIconPositions(app);
+    }
+    clearDrag();
+    // A drop the fence would hide is not where the icon was meant to go.
+    ClearIconsFromFences(app);
 }
 
 void OnIconDrag(Application& app, int action) {
@@ -3918,6 +4291,8 @@ LRESULT CALLBACK PageMouse(int code, WPARAM message, LPARAM parameter) {
             app->pageIconDrag = false;
             app->pageIconCarried = false;
             app->pageIconDragStart = mouse.pt;
+            // Arrange would otherwise adopt the shell's drag, or pull the icon home mid-drag.
+            app->pageIconDropPending = true;
             PostMessageW(app->tray, iconDragNotice, iconDragArm, 0);
         }
         if (message == WM_MOUSEMOVE && app->pageIconDrag && app->pageLeftHeld && !app->pageRightHeld &&
@@ -4016,6 +4391,7 @@ void UpdatePageInput(Application& app) {
     app.pageSwallowLeftUp = false;
     app.pageSwallowRightUp = false;
     app.pageIconDrag = false;
+    app.pageIconDropPending = false;
     app.pageEdgeLatched = false;
     app.pageLeftHeld = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
     app.pageRightHeld = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
@@ -4838,11 +5214,14 @@ void DragFenceItems(Fence& fence) {
     const HWND source = fence.window;
     app.fileDragSource = source;
     DWORD effect = DROPEFFECT_NONE;
-    // These files already live in the desktop folder; the fence only hides their icons. A copy or
-    // a move onto that same folder stops on "源文件名和目标文件名相同". The drop is cancelled and
-    // the icon is unhidden instead.
+    // A file that lives in the desktop folder cannot be dropped on the desktop: Explorer stops on
+    // "源文件名和目标文件名相同". Releasing it there takes it out of the fence instead, and brings
+    // its icon back. That goes for every desktop file in the fence, however it was added; one
+    // the fence hid the icon of is only the common case.
+    const auto desktopFolder = DesktopFolder(FOLDERID_Desktop);
+    const auto publicFolder = DesktopFolder(FOLDERID_PublicDesktop);
     const bool shownOnDesktop = !paths.empty() && std::all_of(paths.begin(), paths.end(),
-        [&](const std::wstring& path) { return fence.desktopItems.contains(path); });
+        [&](const std::wstring& path) { return OnDesktop(path, desktopFolder, publicFolder); });
     struct ReleaseSource : IDropSource {
         ULONG refs = 1;
         bool released = false;
@@ -5025,10 +5404,23 @@ void DeleteFenceItems(Fence& fence) {
         else if (const auto* entry = PortalEntry(fence, index)) path = (fence.listing.folder / entry->name).native();
         if (!path) continue;
         paths.push_back(*path);
-        packed.append(*path);
-        packed.push_back(L'\0');
     }
     if (paths.empty()) return;
+    // A fence holds references; its files stay where they are. Delete takes the item out of the
+    // fence, and an icon the fence had hidden comes back on the desktop. A portal shows the
+    // contents of a folder, so there Delete is the file's own.
+    if (fence.portalRoot.empty()) {
+        for (const auto& path : paths) RemoveFenceItem(fence, path);
+        SaveChanges(fence);
+        SyncDesktopIcons(fence.app, true);
+        InvalidateRect(fence.list, nullptr, FALSE);
+        UpdateSidePane(fence);
+        return;
+    }
+    for (const auto& path : paths) {
+        packed.append(path);
+        packed.push_back(L'\0');
+    }
     packed.push_back(L'\0');
     SHFILEOPSTRUCTW operation{};
     operation.hwnd = fence.window;
@@ -5036,25 +5428,7 @@ void DeleteFenceItems(Fence& fence) {
     operation.pFrom = packed.c_str();
     operation.fFlags = FOF_ALLOWUNDO;
     if (SHFileOperationW(&operation) != 0 || operation.fAnyOperationsAborted) return;
-    if (!fence.portalRoot.empty()) {
-        LoadPortal(fence, fence.listing.folder, Navigation::Refresh);
-        return;
-    }
-    bool changed = false;
-    for (const auto& path : paths) {
-        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
-        const auto index = SendMessageW(fence.list, LB_FINDSTRINGEXACT, -1, reinterpret_cast<LPARAM>(path.c_str()));
-        if (index == LB_ERR) continue;
-        SendMessageW(fence.list, LB_DELETESTRING, index, 0);
-        fence.desktopItems.erase(path);
-        fence.itemInfo.erase(path);
-        changed = true;
-    }
-    if (changed) {
-        SaveChanges(fence);
-        SyncDesktopIcons(fence.app);
-        InvalidateRect(fence.list, nullptr, FALSE);
-    }
+    LoadPortal(fence, fence.listing.folder, Navigation::Refresh);
 }
 
 void RemoveFenceItem(Fence& fence, const std::wstring& path) {
@@ -5932,6 +6306,7 @@ LRESULT CALLBACK TrayProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         SetTimer(window, topologyTimer, 200, nullptr);
         if (!app->pageIconsParked.empty() || app->pageOptions.iconAlign)
             SetTimer(window, iconParkTimer, 750, nullptr);
+        if (app->desktopMode) SetTimer(window, iconFenceTimer, iconFencePoll, nullptr);
         return 0;
     }
     if (app && message == desktopFilesChanged) {
@@ -6039,6 +6414,12 @@ LRESULT CALLBACK TrayProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         if (!app->pageIconsParked.empty()) CheckParkedIcons(*app);
         else if (app->pageOptions.iconAlign && !app->pageIconDrag &&
             GetTickCount64() - app->pageIconArrangedAt >= 600) QuantizeDesktopIcons(*app);
+        return 0;
+    }
+    // Not while a drag is going on: the icon in hand is where the user is putting it, and it
+    // is looked at when the button comes up.
+    if (app && message == WM_TIMER && wParam == iconFenceTimer) {
+        if (!app->pageIconDrag && !app->pageIconDropPending) ClearIconsFromFences(*app);
         return 0;
     }
     if (app && message == WM_TIMER && wParam == iconPlaceTimer) {
@@ -6433,6 +6814,19 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
             FinishDesktopMove(*fence, window, true);
             return 0;
         }
+        // On the desktop the list never has the focus (see selection), so these keys arrive
+        // here. The list's selection is what they act on.
+        if (!Collapsed(*fence) && !fence->appearance.hideItems && !TodoFence(*fence) &&
+            SendMessageW(fence->list, LB_GETSELCOUNT, 0, 0) > 0) {
+            if (wParam == VK_DELETE) {
+                DeleteFenceItems(*fence);
+                return 0;
+            }
+            if (wParam == VK_F2) {
+                RenameFenceItem(*fence);
+                return 0;
+            }
+        }
         break;
     case WM_MOUSELEAVE:
     case WM_NCMOUSELEAVE:
@@ -6535,7 +6929,24 @@ LRESULT CALLBACK FenceProc(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
         if (item && fence->menuTheme.Draw(*item)) return TRUE;
         if (item && item->CtlID == listId && item->hwndItem == fence->list) {
-            if (!TodoFence(*fence) && !GridView(*fence)) DrawFenceItem(*fence, *item);
+            if (!TodoFence(*fence) && !GridView(*fence)) {
+                DrawFenceItem(*fence, *item);
+                // The place a moved item will take: in front of the row the pointer is over. The
+                // rows are drawn one by one, so the line is drawn with that row.
+                if (fence->reorderOver >= 0) {
+                    const bool end = fence->reorderOver >= static_cast<int>(SendMessageW(fence->list, LB_GETCOUNT, 0, 0));
+                    const UINT lineAt = end ? fence->reorderOver - 1 : fence->reorderOver;
+                    if (item->itemID == lineAt && item->itemID != static_cast<UINT>(fence->reorderFrom)) {
+                        const LONG x = end ? item->rcItem.right - 3 : item->rcItem.left;
+                        RECT line{x, item->rcItem.top + 2, x + 3, item->rcItem.bottom - 2};
+                        PaintFill(item->hDC, line, GetSysColor(COLOR_HIGHLIGHT));
+                    }
+                    if (item->itemID == static_cast<UINT>(fence->reorderFrom)) {
+                        // Shade the item that is being moved.
+                        PaintFill(item->hDC, item->rcItem, BlendColor(fence->bodyColor, fence->backgroundText, 28));
+                    }
+                }
+            }
             return TRUE;
         }
         if (item && (item->hwndItem == fence->more || item->hwndItem == fence->addButton)) {
@@ -7595,6 +8006,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         SyncDesktopIcons(app);
         ApplyIconPages(app);
         UpdateRuleMonitoring(app);
+        // With fences on the desktop, no icon may sit under one. The timer keeps watch; the
+        // first look happens once the fences are placed, a moment from now.
+        if (app.tray) SetTimer(app.tray, iconFenceTimer, iconFencePoll, nullptr);
         if (!app.fences.empty() && showCommand != SW_HIDE && !CanSwitchPage(app) &&
             std::none_of(app.fences.begin(), app.fences.end(), [](const auto& fence) {
                 return IsSelectedFence(*fence) && IsOnCurrentPage(*fence);

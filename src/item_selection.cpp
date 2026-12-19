@@ -20,6 +20,7 @@ struct State {
     std::pair<int,int> previousRows{};
     int pressedItem = -1;
     bool selectOnRelease = false;
+    bool reordering = false;
     int clickedItem = -1;
     POINT clickedAt{};
     ULONGLONG clickedAtTime = 0;
@@ -29,6 +30,14 @@ void CancelItemPress(HWND list,State& state) {
     state.pressedItem = -1;
     state.selectOnRelease = false;
     if (GetCapture() == list) ReleaseCapture();
+}
+// Ends an item's travel inside its fence. On a release the fence is asked to put the item down
+// where the pointer is; otherwise the move is given up.
+void EndReorder(HWND list,State& state,int x,int y,bool drop) {
+    if (!state.reordering) return;
+    state.reordering = false;
+    state.geometry.moveItem(drop ? -3 : -2,x,y);
+    CancelItemPress(list,state);
 }
 void Notify(HWND list) {
     InvalidateRect(list,nullptr,FALSE);
@@ -146,7 +155,9 @@ LRESULT CALLBACK Proc(HWND list,UINT message,WPARAM wParam,LPARAM lParam,UINT_PT
             const auto rect = state.geometry.item(index);
             if (PtInRect(&rect,point)) { hit=index; break; }
         }
-        if (!ShellHosted(list)) SetFocus(list);
+        // On the desktop the list must not take focus: Explorer then raises its icon view
+        // over every fence. The fence window takes it instead, and acts on the keys itself.
+        SetFocus(ShellHosted(list) ? GetParent(list) : list);
         if (hit >= 0) {
             // A click the desktop host ate comes back as a second WM_LBUTTONDOWN, not a double-click.
             const UINT dpi = GetDpiForWindow(list);
@@ -203,14 +214,40 @@ LRESULT CALLBACK Proc(HWND list,UINT message,WPARAM wParam,LPARAM lParam,UINT_PT
         SendMessageW(GetParent(list),WM_CONTEXTMENU,reinterpret_cast<WPARAM>(list),MAKELPARAM(screen.x,screen.y));
         return 0;
     }
+    // The pointer moves an item inside the fence: show where it will land, and on release let
+    // the fence put it there. Leaving the fence turns the move into a drag out of it. This comes
+    // before the press below, which would otherwise keep taking the pointer as a press that
+    // has not yet left the fence.
+    if (message == WM_MOUSEMOVE && state.reordering) {
+        if (!state.geometry.moveItem(-1, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
+            const auto dragItems = state.geometry.dragItems;
+            EndReorder(list,state,0,0,false);
+            dragItems();
+        }
+        return 0;
+    }
     if (message == WM_MOUSEMOVE && state.pressedItem >= 0 && GetCapture() == list && (wParam & MK_LBUTTON)) {
         const UINT dpi = GetDpiForWindow(list);
         if (std::abs(GET_X_LPARAM(lParam) - state.start.x) >= GetSystemMetricsForDpi(SM_CXDRAG,dpi) ||
             std::abs(GET_Y_LPARAM(lParam) - state.start.y) >= GetSystemMetricsForDpi(SM_CYDRAG,dpi)) {
             const auto dragItems = state.geometry.dragItems;
+            // A press inside its own fence may reorder before it becomes a drag out.
+            if (state.geometry.moveItem && state.geometry.moveItem(state.pressedItem, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
+                state.reordering = true;
+                return 0;
+            }
             CancelItemPress(list,state);
             dragItems();
         }
+        return 0;
+    }
+    if (message == WM_LBUTTONUP && state.reordering) { EndReorder(list,state,GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam),true); return 0; }
+    if ((message == WM_CANCELMODE || message == WM_CAPTURECHANGED) && state.reordering) {
+        EndReorder(list,state,0,0,false);
+        return 0;
+    }
+    if (message == WM_KEYDOWN && state.reordering) {
+        if (wParam == VK_ESCAPE) EndReorder(list,state,0,0,false);
         return 0;
     }
     if (message == WM_LBUTTONUP && state.pressedItem >= 0) {

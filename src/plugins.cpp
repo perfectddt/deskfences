@@ -172,7 +172,7 @@ int CALLBACK AddTodoFont(const LOGFONTW* font, const TEXTMETRICW*, DWORD, LPARAM
     return 1;
 }
 
-void PaintTodoSwatch(HWND dialog, const DRAWITEMSTRUCT& item, bool set, COLORREF color) {
+void PaintTodoSwatch(HWND dialog, const DRAWITEMSTRUCT& item, bool set, COLORREF color, const wchar_t* empty) {
     const auto& palette = themes::Colors();
     const int saved = SaveDC(item.hDC);
     const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
@@ -186,26 +186,60 @@ void PaintTodoSwatch(HWND dialog, const DRAWITEMSTRUCT& item, bool set, COLORREF
         if (const auto font = SendMessageW(dialog, WM_GETFONT, 0, 0))
             SelectObject(item.hDC, reinterpret_cast<HFONT>(font));
         auto bounds = item.rcItem;
-        DrawTextW(item.hDC, L"自动", -1, &bounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(item.hDC, empty, -1, &bounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     RestoreDC(item.hDC, saved);
 }
 
+bool TodoSwatchSet(const TodoSettingsPanel& panel, int id) {
+    if (id == IDC_TODO_BUTTON) return panel.settings.hasButtonFill;
+    if (id == IDC_TODO_BUTTON_TEXT) return panel.settings.hasButtonText;
+    if (id == IDC_TODO_TITLE_COLOR) return panel.settings.hasTitleColor;
+    return panel.settings.hasFileColor;
+}
+
+COLORREF TodoSwatchColor(const TodoSettingsPanel& panel, int id) {
+    if (id == IDC_TODO_BUTTON) return panel.settings.buttonFill;
+    if (id == IDC_TODO_BUTTON_TEXT) return panel.settings.buttonText;
+    if (id == IDC_TODO_TITLE_COLOR) return panel.settings.titleColor;
+    return panel.settings.hasFileColor ? panel.settings.fileColor : todo::DefaultFileColor();
+}
+
+void SetTodoSwatch(TodoSettingsPanel& panel, int id, bool set, COLORREF color) {
+    if (id == IDC_TODO_BUTTON) {
+        panel.settings.hasButtonFill = set;
+        if (set) panel.settings.buttonFill = color;
+    } else if (id == IDC_TODO_BUTTON_TEXT) {
+        panel.settings.hasButtonText = set;
+        if (set) panel.settings.buttonText = color;
+    } else if (id == IDC_TODO_TITLE_COLOR) {
+        panel.settings.hasTitleColor = set;
+        if (set) panel.settings.titleColor = color;
+    } else {
+        panel.settings.hasFileColor = set;
+        if (set) panel.settings.fileColor = color;
+    }
+}
+
 void ChooseTodoColor(HWND dialog, TodoSettingsPanel& panel, int id) {
-    const bool fill = id == IDC_TODO_BUTTON;
-    const bool set = fill ? panel.settings.hasButtonFill : panel.settings.hasButtonText;
-    const COLORREF current = fill ? panel.settings.buttonFill : panel.settings.buttonText;
-    const COLORREF start = set ? current : (fill ? themes::Colors().card : themes::Colors().ink);
+    const bool set = TodoSwatchSet(panel, id);
+    const COLORREF current = TodoSwatchColor(panel, id);
+    const COLORREF start = set ? current : (id == IDC_TODO_BUTTON ? themes::Colors().card : themes::Colors().ink);
     const auto chosen = colorpicker::Edit(panel.instance, dialog, start);
     if (!chosen) return;
-    if (fill) {
-        panel.settings.hasButtonFill = true;
-        panel.settings.buttonFill = *chosen;
-    } else {
-        panel.settings.hasButtonText = true;
-        panel.settings.buttonText = *chosen;
-    }
+    SetTodoSwatch(panel, id, true, *chosen);
     InvalidateRect(GetDlgItem(dialog, id), nullptr, FALSE);
+}
+
+void FillTodoFonts(HWND dialog, int id, const std::wstring& selected) {
+    const HWND fonts = GetDlgItem(dialog, id);
+    LOGFONTW query{};
+    query.lfCharSet = DEFAULT_CHARSET;
+    const auto dc = GetDC(dialog);
+    EnumFontFamiliesExW(dc, &query, AddTodoFont, reinterpret_cast<LPARAM>(fonts), 0);
+    ReleaseDC(dialog, dc);
+    SendMessageW(fonts, CB_LIMITTEXT, 31, 0);
+    if (!selected.empty()) SetWindowTextW(fonts, selected.c_str());
 }
 
 std::filesystem::path OrgInDialog(HWND dialog) {
@@ -324,14 +358,12 @@ INT_PTR CALLBACK TodoSettingsProc(HWND dialog, UINT message, WPARAM wParam, LPAR
         SetDlgItemTextW(dialog, IDC_TODO_ORG, panel->settings.orgFolder.c_str());
         SetDlgItemTextW(dialog, IDC_TODO_FILTER, panel->settings.filter.c_str());
         SetDlgItemTextW(dialog, IDC_TODO_IMAGE, panel->settings.imageFolder.c_str());
-        const HWND fonts = GetDlgItem(dialog, IDC_TODO_BUTTON_FONT);
-        LOGFONTW query{};
-        query.lfCharSet = DEFAULT_CHARSET;
-        const auto dc = GetDC(dialog);
-        EnumFontFamiliesExW(dc, &query, AddTodoFont, reinterpret_cast<LPARAM>(fonts), 0);
-        ReleaseDC(dialog, dc);
-        SendMessageW(fonts, CB_LIMITTEXT, 31, 0);
-        if (!panel->settings.buttonFont.empty()) SetWindowTextW(fonts, panel->settings.buttonFont.c_str());
+        FillTodoFonts(dialog, IDC_TODO_BUTTON_FONT, panel->settings.buttonFont);
+        FillTodoFonts(dialog, IDC_TODO_TITLE_FONT, panel->settings.titleFont);
+        FillTodoFonts(dialog, IDC_TODO_FILE_FONT,
+            panel->settings.fileFont.empty() ? todo::kDefaultFileFont : panel->settings.fileFont);
+        CheckDlgButton(dialog, IDC_TODO_TITLE_BOLD, panel->settings.titleBold ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(dialog, IDC_TODO_FILE_BOLD, panel->settings.fileBold ? BST_CHECKED : BST_UNCHECKED);
         SendDlgItemMessageW(dialog, IDC_TODO_ORG, EM_SETLIMITTEXT, MAX_PATH - 1, 0);
         SendDlgItemMessageW(dialog, IDC_TODO_FILTER, EM_SETLIMITTEXT, 240, 0);
         SendDlgItemMessageW(dialog, IDC_TODO_IMAGE, EM_SETLIMITTEXT, MAX_PATH - 1, 0);
@@ -362,21 +394,22 @@ INT_PTR CALLBACK TodoSettingsProc(HWND dialog, UINT message, WPARAM wParam, LPAR
     if (!panel) return FALSE;
     if (message == WM_DRAWITEM) {
         const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
-        if (item.CtlID != IDC_TODO_BUTTON && item.CtlID != IDC_TODO_BUTTON_TEXT) return FALSE;
-        const bool fill = item.CtlID == IDC_TODO_BUTTON;
-        PaintTodoSwatch(dialog, item, fill ? panel->settings.hasButtonFill : panel->settings.hasButtonText,
-            fill ? panel->settings.buttonFill : panel->settings.buttonText);
+        if (item.CtlID != IDC_TODO_BUTTON && item.CtlID != IDC_TODO_BUTTON_TEXT &&
+            item.CtlID != IDC_TODO_TITLE_COLOR && item.CtlID != IDC_TODO_FILE_COLOR) return FALSE;
+        const wchar_t* empty = item.CtlID == IDC_TODO_FILE_COLOR ? L"灰色" : L"自动";
+        PaintTodoSwatch(dialog, item, TodoSwatchSet(*panel, item.CtlID), TodoSwatchColor(*panel, item.CtlID), empty);
         return TRUE;
     }
     if (message == WM_CONTEXTMENU) {
         const int id = GetDlgCtrlID(reinterpret_cast<HWND>(wParam));
-        if (id != IDC_TODO_BUTTON && id != IDC_TODO_BUTTON_TEXT) return FALSE;
-        if (id == IDC_TODO_BUTTON) panel->settings.hasButtonFill = false;
-        else panel->settings.hasButtonText = false;
+        if (id != IDC_TODO_BUTTON && id != IDC_TODO_BUTTON_TEXT &&
+            id != IDC_TODO_TITLE_COLOR && id != IDC_TODO_FILE_COLOR) return FALSE;
+        SetTodoSwatch(*panel, id, false, 0);
         InvalidateRect(reinterpret_cast<HWND>(wParam), nullptr, FALSE);
         return TRUE;
     }
-    if (message == WM_COMMAND && (LOWORD(wParam) == IDC_TODO_BUTTON || LOWORD(wParam) == IDC_TODO_BUTTON_TEXT) &&
+    if (message == WM_COMMAND && (LOWORD(wParam) == IDC_TODO_BUTTON || LOWORD(wParam) == IDC_TODO_BUTTON_TEXT ||
+        LOWORD(wParam) == IDC_TODO_TITLE_COLOR || LOWORD(wParam) == IDC_TODO_FILE_COLOR) &&
         HIWORD(wParam) == STN_CLICKED) {
         ChooseTodoColor(dialog, *panel, LOWORD(wParam));
         return TRUE;
@@ -417,11 +450,15 @@ INT_PTR CALLBACK TodoSettingsProc(HWND dialog, UINT message, WPARAM wParam, LPAR
         std::array<wchar_t, MAX_PATH> image{};
         std::array<wchar_t, 241> filter{};
         std::array<wchar_t, 32> buttonFont{};
+        std::array<wchar_t, 32> titleFont{};
+        std::array<wchar_t, 32> fileFont{};
         std::array<wchar_t, 481> command{};
         GetDlgItemTextW(dialog, IDC_TODO_ORG, folder.data(), static_cast<int>(folder.size()));
         GetDlgItemTextW(dialog, IDC_TODO_IMAGE, image.data(), static_cast<int>(image.size()));
         GetDlgItemTextW(dialog, IDC_TODO_FILTER, filter.data(), static_cast<int>(filter.size()));
         GetDlgItemTextW(dialog, IDC_TODO_BUTTON_FONT, buttonFont.data(), static_cast<int>(buttonFont.size()));
+        GetDlgItemTextW(dialog, IDC_TODO_TITLE_FONT, titleFont.data(), static_cast<int>(titleFont.size()));
+        GetDlgItemTextW(dialog, IDC_TODO_FILE_FONT, fileFont.data(), static_cast<int>(fileFont.size()));
         GetDlgItemTextW(dialog, IDC_TODO_COMMAND, command.data(), static_cast<int>(command.size()));
         auto settings = panel->settings;
         settings.enabled = IsDlgButtonChecked(dialog, IDC_TODO_ENABLE) == BST_CHECKED;
@@ -430,6 +467,10 @@ INT_PTR CALLBACK TodoSettingsProc(HWND dialog, UINT message, WPARAM wParam, LPAR
         settings.imageFolder = text::Trim(std::wstring_view(image.data()));
         settings.filter = std::wstring(text::Trim(std::wstring_view(filter.data())));
         settings.buttonFont = std::wstring(text::Trim(std::wstring_view(buttonFont.data())));
+        settings.titleFont = std::wstring(text::Trim(std::wstring_view(titleFont.data())));
+        settings.fileFont = std::wstring(text::Trim(std::wstring_view(fileFont.data())));
+        settings.titleBold = IsDlgButtonChecked(dialog, IDC_TODO_TITLE_BOLD) == BST_CHECKED;
+        settings.fileBold = IsDlgButtonChecked(dialog, IDC_TODO_FILE_BOLD) == BST_CHECKED;
         settings.externalCommand = std::wstring(text::Trim(std::wstring_view(command.data())));
         RefreshPlaceFolder(dialog, *panel);
         StoreVisiblePlace(dialog, *panel);
@@ -442,7 +483,7 @@ INT_PTR CALLBACK TodoSettingsProc(HWND dialog, UINT message, WPARAM wParam, LPAR
             SetDlgItemTextW(dialog, IDC_TODO_STATUS, L"默认位置的文件必须在 Org 文件夹内。");
             return TRUE;
         }
-        if (settings.buttonFont.size() >= 32) {
+        if (settings.buttonFont.size() >= 32 || settings.titleFont.size() >= 32 || settings.fileFont.size() >= 32) {
             SetDlgItemTextW(dialog, IDC_TODO_STATUS, L"字体名不能超过 31 个字符。");
             return TRUE;
         }

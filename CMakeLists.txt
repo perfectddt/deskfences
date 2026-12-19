@@ -36,7 +36,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/build/settings-ui-qa.cpp")
 add_executable(Settings-UI-QA WIN32 build/settings-ui-qa.cpp src/appearance.cpp src/appearance.rc src/desktop_catalog.cpp
     src/color_picker.cpp src/color_picker.rc
     src/desktop_monitor.cpp src/desktop_picker.cpp src/desktop_placement.cpp src/desktop_rule.cpp src/dialog_style.cpp
-    src/desktop_picker.rc src/rule_store.cpp src/fence_icons.cpp src/layout.cpp src/peek_shortcut.cpp src/peek_shortcut.rc
+    src/desktop.cpp src/desktop_picker.rc src/rule_store.cpp src/fence_icons.cpp src/layout.cpp src/peek_shortcut.cpp src/peek_shortcut.rc
     src/plugin_store.cpp src/plugins.cpp src/plugins.rc src/org_tasks.cpp src/todo_tasks.cpp src/fence_search.cpp src/fence_files.cpp src/shell_menu.cpp src/shell_menu.rc
     src/snapshots.cpp src/snapshots.rc src/wallpaper.cpp src/wallpaper.rc src/settings.cpp src/settings.rc
     src/desktop_pages.cpp src/desktop_pages.rc src/organizer.cpp src/organizer.rc

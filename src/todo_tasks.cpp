@@ -241,7 +241,7 @@ std::optional<Settings> ParseSettings(std::wstring_view stored) {
         if (value.size() >= 2 && value.front() == L'!' &&
             (value[1] == L'I' || value[1] == L'E' || value[1] == L'B' || value[1] == L'P' ||
              value[1] == L'Q' || value[1] == L'R' || value[1] == L'S' || value[1] == L'U' ||
-             value[1] == L'N')) {
+             value[1] == L'N' || value[1] == L'T' || value[1] == L'F')) {
             const auto body = value.substr(2);
             if (value[1] == L'I') settings.imageFolder = std::filesystem::path(std::wstring(body));
             else if (value[1] == L'E' && value.size() <= 482) settings.externalCommand = std::wstring(body);
@@ -281,6 +281,35 @@ std::optional<Settings> ParseSettings(std::wstring_view stored) {
                 }
                 if (font.size() >= 32) return std::nullopt;
                 settings.buttonFont = std::wstring(font);
+            } else if (value[1] == L'T' || value[1] == L'F') {
+                const auto first = body.find(L'|');
+                const auto second = first == body.npos ? body.npos : body.find(L'|', first + 1);
+                if (second == body.npos) return std::nullopt;
+                const auto ink = body.substr(0, first);
+                const auto weight = body.substr(first + 1, second - first - 1);
+                const auto font = body.substr(second + 1);
+                if (font.size() >= 32) return std::nullopt;
+                if (weight != L"0" && weight != L"1") return std::nullopt;
+                COLORREF color = 0;
+                bool hasColor = false;
+                if (!ink.empty()) {
+                    unsigned parsed = 0;
+                    if (ink.size() != 7 || swscanf_s(std::wstring(ink).c_str(), L"#%6x", &parsed) != 1)
+                        return std::nullopt;
+                    hasColor = true;
+                    color = RGB((parsed >> 16) & 255, (parsed >> 8) & 255, parsed & 255);
+                }
+                if (value[1] == L'T') {
+                    settings.titleFont = std::wstring(font);
+                    settings.titleBold = weight == L"1";
+                    settings.hasTitleColor = hasColor;
+                    settings.titleColor = color;
+                } else {
+                    settings.fileFont = std::wstring(font);
+                    settings.fileBold = weight == L"1";
+                    settings.hasFileColor = hasColor;
+                    settings.fileColor = color;
+                }
             }
             continue;
         }
@@ -333,6 +362,22 @@ std::wstring SerializeSettings(const Settings& settings) {
     if (!settings.lastFile.empty()) text += L"\r\n!S" + settings.lastFile;
     if (!settings.lastParent.empty()) text += L"\r\n!U" + settings.lastParent;
     if (settings.plainHeadlines) text += L"\r\n!N1";
+    const auto style = [](const wchar_t* tag, std::wstring_view font, bool bold, bool hasColor, COLORREF color) {
+        std::wstring line = L"\r\n";
+        line += tag;
+        if (hasColor) {
+            wchar_t ink[12]{};
+            swprintf_s(ink, L"#%02X%02X%02X", GetRValue(color), GetGValue(color), GetBValue(color));
+            line += ink;
+        }
+        line += bold ? L"|1|" : L"|0|";
+        line += font;
+        return line;
+    };
+    const bool titleStyled = !settings.titleFont.empty() || settings.titleBold || settings.hasTitleColor;
+    const bool fileDefault = settings.fileFont == kDefaultFileFont && !settings.fileBold && !settings.hasFileColor;
+    if (titleStyled) text += style(L"!T", settings.titleFont, settings.titleBold, settings.hasTitleColor, settings.titleColor);
+    if (!fileDefault) text += style(L"!F", settings.fileFont, settings.fileBold, settings.hasFileColor, settings.fileColor);
     return text;
 }
 

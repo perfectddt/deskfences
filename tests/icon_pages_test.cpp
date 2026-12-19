@@ -1,5 +1,6 @@
 #include "icon_pages.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -131,18 +132,122 @@ int main() {
         cells[2].home.x == 11 && cells[2].home.y == 105 &&
         cells[3].home.x == 11 && cells[3].home.y == 2,
         "piled homes were not given their own cells");
+    std::vector<iconpages::Assignment> close{
+        {L"C:\\Desktop\\one.lnk", 11, 0, {11, 2}},
+        {L"C:\\Desktop\\two.lnk", 11, 0, {40, 2}},
+    };
+    passed &= check(!iconpages::Separate(close, {}, spread, 100, 100) &&
+        close[0].home.x == 11 && close[1].home.x == 40,
+        "icons that only share a cell were pushed apart");
+    // Dropping into a cell another icon already holds sends the dropped one back, and puts
+    // back an icon the shell shoved aside. A parked icon (off the screen) is not pulled in.
+    const RECT desk{0, 0, 1920, 1080};
+    const POINT grid{0, 0};
+    const std::vector<iconpages::LiveIcon> pressed{
+        {L"C:\\Desktop\\a.lnk", {10, 10}, true},
+        {L"C:\\Desktop\\b.lnk", {200, 10}, false},
+        {L"C:\\Desktop\\parked.lnk", {-4000, -4000}, false},
+    };
+    const auto restored = iconpages::SettleDrop(pressed,
+        {{L"C:\\Desktop\\a.lnk", {190, 20}, true}},
+        {{L"C:\\Desktop\\a.lnk", {190, 20}, true}, {L"C:\\Desktop\\b.lnk", {200, 10}, false},
+            {L"C:\\Desktop\\parked.lnk", {30, 30}, false}},
+        {}, desk, 100, 100, grid);
+    passed &= check(restored.size() == 1 && restored.front().id == L"C:\\Desktop\\a.lnk" &&
+        restored.front().at.x == 10 && restored.front().at.y == 10,
+        "an icon dropped onto another did not go back");
+    const auto shoved = iconpages::SettleDrop(pressed,
+        {{L"C:\\Desktop\\a.lnk", {190, 20}, true}},
+        {{L"C:\\Desktop\\a.lnk", {190, 20}, true}, {L"C:\\Desktop\\b.lnk", {480, 10}, false}},
+        {}, desk, 100, 100, grid);
+    passed &= check(shoved.size() == 2 && shoved[0].id == L"C:\\Desktop\\a.lnk" && shoved[0].at.x == 10 &&
+        shoved[1].id == L"C:\\Desktop\\b.lnk" && shoved[1].at.x == 200 && shoved[1].at.y == 10,
+        "an icon the shell shoved was left where it landed");
+    const auto clear = iconpages::SettleDrop(pressed,
+        {{L"C:\\Desktop\\a.lnk", {400, 20}, true}},
+        {{L"C:\\Desktop\\a.lnk", {400, 20}, true}, {L"C:\\Desktop\\b.lnk", {200, 10}, false}},
+        {}, desk, 100, 100, grid);
+    passed &= check(clear.empty(), "an icon dropped on an empty cell was sent back");
+    const auto shortOf = iconpages::SettleDrop(pressed,
+        {{L"C:\\Desktop\\a.lnk", {149, 10}, true}},
+        {{L"C:\\Desktop\\a.lnk", {149, 10}, true}, {L"C:\\Desktop\\b.lnk", {200, 10}, false}},
+        {}, desk, 100, 100, grid);
+    passed &= check(shortOf.empty(), "an icon dropped short of the next cell was sent back");
+    const std::vector<iconpages::Assignment> placed{
+        {L"C:\\Desktop\\away.lnk", 11, 2, {140, 40}},
+    };
+    const std::vector<iconpages::LiveIcon> shifted{{L"C:\\Desktop\\away.lnk", {500, 300}, false}};
+    const auto adopted = iconpages::Arrange(placed, shifted, {{11, 2}}, screen, {}, {});
+    const auto held = iconpages::Arrange(placed, shifted, {{11, 2}}, screen, {}, {}, false, false);
+    passed &= check(adopted.changed && adopted.assignments.front().home.x == 500 &&
+        !held.changed && held.assignments.front().home.x == 140 && held.assignments.front().home.y == 40 &&
+        held.moves.size() == 1 && held.moves.front().at.x == 140 && held.moves.front().at.y == 40,
+        "a shove was kept as the icon's home");
     // A desktop refresh brings the parked icons back onto the screen. Alignment turned
     // back on counts the same: it drags them there.
     const RECT lattice{0, 0, 800, 600};
     const POINT origin{10, 20};
     const POINT onCell = iconpages::SnapToGrid({110, 210}, lattice, 100, 100, origin);
     const POINT edge = iconpages::SnapToGrid({790, 590}, lattice, 100, 100, origin);
-    passed &= check(onCell.x == 110 && onCell.y == 220 && edge.x == 710 && edge.y == 520 &&
+    passed &= check(onCell.x == 110 && onCell.y == 220 && edge.x == 710 && edge.y == 420 &&
         iconpages::SnapToGrid({0, 0}, lattice, 100, 100, origin).x == 10,
         "a point between cells was not snapped onto the grid");
+    // The glyph hangs 84px below its point: the row at y=520 would poke out of a 600px work
+    // area (behind the taskbar), so the snap steps a whole row up to 420.
+    const POINT behindTaskbar = iconpages::SnapToGrid({110, 520}, lattice, 100, 100, origin);
+    passed &= check(behindTaskbar.x == 110 && behindTaskbar.y == 420,
+        "a grid point whose glyph hangs past the work area was not stepped up");
+    const POINT inset = iconpages::SnapToGrid({0, 0}, lattice, 100, 100, origin, {12, 0});
+    const POINT inside = iconpages::SnapToGrid({110, 210}, lattice, 100, 100, origin, {12, 0});
+    passed &= check(inset.x == 12 && inset.y == 20 && inside.x == 110 && inside.y == 220,
+        "a grid point on the screen edge was left clipping the icon");
     passed &= check(!iconpages::Moved({34, 33, false, false}, 33) &&
         iconpages::Moved({34, 30, false, false}, 33) && iconpages::Moved({34, 33, true, false}, 33) &&
         iconpages::Moved({34, 33, false, true}, 33), "parked icons that came back were not noticed");
+    // A fence covers the desktop from (300, 100) to (700, 400). An icon under it moves to the
+    // nearest free cell on the grid; one beside it stays.
+    const RECT covered{300, 100, 700, 400};
+    std::vector<POINT> heldCells;
+    const std::vector<iconpages::LiveIcon> underFence{
+        {L"C:\\Desktop\\under.lnk", {410, 220}, false},
+        {L"C:\\Desktop\\clear.lnk", {110, 220}, false},
+        {L"C:\\Desktop\\fenced.lnk", {510, 320}, false},
+    };
+    const auto cleared = iconpages::ClearOf(underFence, {covered}, lattice, 100, 100, origin, {}, {L"c:\\desktop\\fenced.lnk"}, heldCells);
+    // The icon the fence shows stays where it is, and so does the one beside the fence.
+    const bool untouched = std::none_of(cleared.begin(), cleared.end(), [](const iconpages::Move& move) {
+        return move.id == L"C:\\Desktop\\fenced.lnk" || move.id == L"C:\\Desktop\\clear.lnk";
+    });
+    const bool movedOut = cleared.size() == 1 && cleared.front().id == L"C:\\Desktop\\under.lnk" &&
+        (cleared.front().at.x + 50 <= 300 || cleared.front().at.x - 12 >= 700 ||
+         cleared.front().at.y + 80 <= 100 || cleared.front().at.y >= 400);
+    passed &= check(untouched && movedOut, "an icon under a fence was not moved clear of it");
+    heldCells.clear();
+    const auto none = iconpages::ClearOf(underFence, {}, lattice, 100, 100, origin, {}, {}, heldCells);
+    passed &= check(none.empty(), "an icon moved although nothing covers it");
+    // The shell lets its grid run below the taskbar. An icon left on that last row is pulled
+    // up to the fitted cell even when no fence covers it.
+    const std::vector<iconpages::LiveIcon> hanging{
+        {L"C:\\Desktop\\bottom.lnk", {110, 520}, false},
+        {L"C:\\Desktop\\fits.lnk", {210, 420}, false},
+    };
+    heldCells.clear();
+    const auto lifted = iconpages::ClearOf(hanging, {}, lattice, 100, 100, origin, {}, {}, heldCells);
+    passed &= check(lifted.size() == 1 && lifted.front().id == L"C:\\Desktop\\bottom.lnk" &&
+        lifted.front().at.x == 110 && lifted.front().at.y == 420,
+        "an icon behind the taskbar was not pulled up");
+    // A deleted file keeps a home in the saved pages. It must not hold its cell against an icon
+    // the user puts there, so it is dropped. A fence's own icon is not in the desktop view, and stays.
+    std::vector<iconpages::Assignment> stale{
+        {L"C:\\Desktop\\gone.lnk", 11, 0, {76, 309}},
+        {L"C:\\Desktop\\away.lnk", 11, 0, {140, 40}},
+        {L"C:\\Desktop\\fenced.lnk", 11, 0, {240, 40}},
+    };
+    const bool forgot = iconpages::ForgetMissing(stale, live, {L"C:\\Desktop\\fenced.lnk"});
+    passed &= check(forgot && stale.size() == 2 &&
+        std::none_of(stale.begin(), stale.end(), [](const iconpages::Assignment& item) {
+            return item.id == L"C:\\Desktop\\gone.lnk";
+        }), "a deleted icon kept its place in the saved pages");
     if (!passed) return 1;
     return 0;
 }

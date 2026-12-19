@@ -1,4 +1,5 @@
 #include "shell_menu.h"
+#include "desktop.h"
 #include "dialog_style.h"
 #include <shellapi.h>
 #include <shlobj.h>
@@ -88,6 +89,9 @@ LRESULT CALLBACK Messages(HWND window,UINT message,WPARAM wParam,LPARAM lParam,U
 }
 bool Show(HWND owner,std::vector<std::wstring>& paths,POINT point,bool extended) {
     if (paths.empty()) return false;
+    // Shift keeps the classic menu. A normal click uses the menu Windows 11 shows for these
+    // items; a path the desktop view cannot select falls through to the classic one.
+    if (!extended && desktop::ShowDesktopContextMenu(paths, point)) return true;
     std::vector<PIDLIST_ABSOLUTE> ids;
     for (const auto& path : paths) {
         PIDLIST_ABSOLUTE id = nullptr;

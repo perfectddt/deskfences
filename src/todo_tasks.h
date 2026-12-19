@@ -13,6 +13,9 @@
 
 namespace todo {
 
+inline constexpr wchar_t kDefaultFileFont[] = L"黑体";
+inline COLORREF DefaultFileColor() { return RGB(158, 162, 170); }
+
 enum class View { All, Today, Important, Done };
 
 struct Item {
@@ -60,6 +63,17 @@ struct Settings {
     COLORREF buttonFill = 0;
     COLORREF buttonText = 0;
     std::wstring buttonFont;
+    // The row title, the words before the file name. An empty font keeps the fence font.
+    std::wstring titleFont;
+    bool titleBold = false;
+    bool hasTitleColor = false;
+    COLORREF titleColor = 0;
+    // The file name drawn after the title. Empty follows the fence; otherwise the default
+    // is kDefaultFileFont, not bold, in DefaultFileColor().
+    std::wstring fileFont = kDefaultFileFont;
+    bool fileBold = false;
+    bool hasFileColor = false;
+    COLORREF fileColor = 0;
     // Where a new or moved entry starts. An empty file means inbox.org. An empty parent
     // means the top level. placeUsesLast reuses the file and parent chosen last time.
     bool placeUsesLast = false;

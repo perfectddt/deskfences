@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -36,7 +37,9 @@ constexpr int multiId = 19;
 constexpr int saveFilterId = 20;
 constexpr int filterId = 21;
 constexpr int helpId = 22;
+constexpr int foldId = 23;
 constexpr char filterStoreId[] = "todo-filters";
+constexpr char chromeStoreId[] = "todo-chrome";
 constexpr int maxSavedFilters = 24;
 constexpr wchar_t searchCue[] = L"搜索  词 \"短语\"  -排除  a|b  level:2  parent:父标题  title:  tag:  file:";
 
@@ -47,12 +50,17 @@ struct View {
     HWND search = nullptr;
     HWND saveFilter = nullptr;
     HWND help = nullptr;
+    HWND fold = nullptr;
     HWND compose = nullptr;
+    // The search row, the buttons and the new-item row. Folded, the list uses that space.
+    bool chromeOpen = true;
     HWND clear = nullptr;
     std::array<HWND, 7> actions{};
     std::vector<std::pair<std::wstring, std::wstring>> savedFilters;
     std::array<HWND, 4> filters{};
     HFONT buttonFont = nullptr;
+    HFONT titleFont = nullptr;
+    HFONT fileFont = nullptr;
     todo::Settings settings;
     std::vector<todo::Item> items;
     std::vector<std::size_t> visible;
@@ -70,7 +78,10 @@ struct View {
     int revealed = -1;
     int press = -1;
     int pressX = 0;
+    int pressY = 0;
     bool sliding = false;
+    bool dragging = false;
+    int dragOver = -1;
     int pressAction = -1;
     HWND titleHost = nullptr;
     HWND titleEdit = nullptr;
@@ -272,6 +283,17 @@ bool WriteFilters(const View& view) {
     return plugins::Store(view.layoutFile).SaveText(filterStoreId, text);
 }
 
+void ReadChrome(View& view) {
+    if (view.layoutFile.empty()) return;
+    const auto stored = plugins::Store(view.layoutFile).ReadText(chromeStoreId);
+    view.chromeOpen = !stored || stored->empty() || stored->front() != L'0';
+}
+
+void RememberChrome(const View& view) {
+    if (view.layoutFile.empty()) return;
+    plugins::Store(view.layoutFile).SaveText(chromeStoreId, view.chromeOpen ? L"1" : L"0");
+}
+
 void Load(View& view) {
     view.picked.clear();
     view.selected = -1;
@@ -308,6 +330,7 @@ void Reload(View& view) {
 }
 
 struct Chrome {
+    RECT fold{};
     RECT search{};
     RECT help{};
     RECT save{};
@@ -325,7 +348,16 @@ Chrome ChromeOf(const View& view) {
     const int gap = Scale(view, 4);
     const int row = Scale(view, 28);
     const int right = std::max(inset, width - inset);
-    const int span = std::max(0, right - inset);
+    Chrome chrome;
+    if (!view.chromeOpen) {
+        chrome.fold = {inset, inset, right, inset + row};
+        chrome.clear = chrome.fold.bottom + gap;
+        chrome.content = chrome.clear;
+        return chrome;
+    }
+    chrome.fold = {inset, inset, inset + row, inset + row};
+    const int left = static_cast<int>(chrome.fold.right) + gap;
+    const int span = std::max(0, right - left);
     int saveWidth = Scale(view, 120);
     const int minSearch = Scale(view, 64);
     // The help button keeps its width between the search box and the save button. The save
@@ -335,12 +367,11 @@ Chrome ChromeOf(const View& view) {
     const int between = helpWidth ? gap * 2 : gap;
     if (span < saveWidth + helpWidth + between + minSearch)
         saveWidth = std::max(0, span - helpWidth - between - minSearch);
-    Chrome chrome;
     chrome.save = {right - saveWidth, inset, right, inset + row};
-    chrome.help = {std::max(inset, static_cast<int>(chrome.save.left) - (helpWidth ? helpWidth + gap : 0)), inset, 0,
+    chrome.help = {std::max(left, static_cast<int>(chrome.save.left) - (helpWidth ? helpWidth + gap : 0)), inset, 0,
                    inset + row};
     chrome.help.right = chrome.help.left + helpWidth;
-    chrome.search = {inset, inset, std::max(inset, static_cast<int>(chrome.help.left) - gap), inset + row};
+    chrome.search = {left, inset, std::max(left, static_cast<int>(chrome.help.left) - gap), inset + row};
     const int buttonTop = chrome.search.bottom + gap;
     chrome.buttons = {inset, buttonTop, right, buttonTop + row};
     const int composeTop = chrome.buttons.bottom + gap;
@@ -357,19 +388,32 @@ RECT Content(const View& view) {
     return area;
 }
 
+HFONT RowFont(View& view, const std::wstring& face, bool bold) {
+    if (face.empty()) return nullptr;
+    return CreateFontW(-Scale(view, 14), 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, face.c_str());
+}
+
 void ApplyButtonFont(View& view) {
-    if (view.buttonFont) {
-        DeleteObject(view.buttonFont);
-        view.buttonFont = nullptr;
-    }
+    if (view.buttonFont) DeleteObject(view.buttonFont);
+    if (view.titleFont) DeleteObject(view.titleFont);
+    if (view.fileFont) DeleteObject(view.fileFont);
+    view.buttonFont = nullptr;
+    view.titleFont = nullptr;
+    view.fileFont = nullptr;
     if (!view.settings.buttonFont.empty()) {
         view.buttonFont = CreateFontW(-Scale(view, 14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
             DEFAULT_PITCH | FF_DONTCARE, view.settings.buttonFont.c_str());
     }
+    view.titleFont = RowFont(view, view.settings.titleFont, view.settings.titleBold);
+    const std::wstring fileFace = view.settings.fileFont.empty() ? todo::kDefaultFileFont : view.settings.fileFont;
+    view.fileFont = RowFont(view, fileFace, view.settings.fileBold);
     const HFONT font = view.buttonFont ? view.buttonFont : view.host.font;
     if (view.saveFilter && font) SendMessageW(view.saveFilter, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
     if (view.help && font) SendMessageW(view.help, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+    if (view.fold && font) SendMessageW(view.fold, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
     for (const auto button : view.actions)
         if (button && font) SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
 }
@@ -538,15 +582,17 @@ void Paint(View& view, HDC dc) {
     if (view.host.font) SelectObject(dc, view.host.font);
     SetBkMode(dc, TRANSPARENT);
     const Chrome chrome = ChromeOf(view);
-    const RECT search = chrome.search;
-    SetDCBrushColor(dc, FieldFill(view, false));
-    SetDCPenColor(dc, FieldEdge(view));
-    RoundRect(dc, search.left, search.top, search.right, search.bottom, Scale(view, 8), Scale(view, 8));
-    const RECT compose = chrome.compose;
-    SetDCBrushColor(dc, FieldFill(view, true));
-    SetDCPenColor(dc, FieldEdge(view));
-    RoundRect(dc, compose.left, compose.top, compose.right, compose.bottom, Scale(view, 8), Scale(view, 8));
-    DrawNewRowMarks(view, dc, compose);
+    if (view.chromeOpen) {
+        const RECT search = chrome.search;
+        SetDCBrushColor(dc, FieldFill(view, false));
+        SetDCPenColor(dc, FieldEdge(view));
+        RoundRect(dc, search.left, search.top, search.right, search.bottom, Scale(view, 8), Scale(view, 8));
+        const RECT compose = chrome.compose;
+        SetDCBrushColor(dc, FieldFill(view, true));
+        SetDCPenColor(dc, FieldEdge(view));
+        RoundRect(dc, compose.left, compose.top, compose.right, compose.bottom, Scale(view, 8), Scale(view, 8));
+        DrawNewRowMarks(view, dc, compose);
+    }
     const RECT content = Content(view);
     Collect(view);
     const int rowHeight = RowHeight(view);
@@ -612,8 +658,35 @@ void Paint(View& view, HDC dc) {
         const int labelRight = (open ? ActionButtonRect(view, card, 0).left : chevron.left) - Scale(view, 4);
         const int labelEnd = std::max(textLeft, labelRight);
         RECT label{textLeft, card.top, labelEnd, card.bottom};
-        const auto caption = item.file.empty() ? item.text : item.text + L"  \u00b7  " + item.file;
-        DrawTextW(dc, caption.c_str(), -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        const bool dropped = visual == view.dragOver && view.dragging;
+        if (dropped) {
+            SetDCPenColor(dc, AccentOf(view));
+            SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+            RoundRect(dc, card.left + Scale(view, 1), card.top + Scale(view, 1),
+                card.right - Scale(view, 1), card.bottom - Scale(view, 1), Scale(view, 8), Scale(view, 8));
+        }
+        const HFONT titleFont = view.titleFont ? view.titleFont : view.host.font;
+        const HFONT fileFont = view.fileFont ? view.fileFont : view.host.font;
+        const COLORREF titleInk = view.settings.hasTitleColor && !done ? view.settings.titleColor : ink;
+        const COLORREF fileInk = view.settings.hasFileColor ? view.settings.fileColor : todo::DefaultFileColor();
+        if (titleFont) SelectObject(dc, titleFont);
+        SetTextColor(dc, titleInk);
+        RECT measured = label;
+        DrawTextW(dc, item.text.c_str(), -1, &measured, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
+        const int titleWidth = std::max(0L, measured.right - measured.left);
+        RECT title = label;
+        if (!item.file.empty() && titleWidth < label.right - label.left)
+            title.right = std::min(label.right, label.left + titleWidth);
+        DrawTextW(dc, item.text.c_str(), -1, &title, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        RECT fileText = label;
+        if (!item.file.empty() && title.right < label.right) {
+            if (fileFont) SelectObject(dc, fileFont);
+            SetTextColor(dc, fileInk);
+            const auto fileLabel = L"  \u00b7  " + item.file;
+            fileText.left = title.right;
+            DrawTextW(dc, fileLabel.c_str(), -1, &fileText,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
         if (open) {
             constexpr const wchar_t* labels[]{L"\u7f16\u8f91", L"\u79fb\u52a8", L"\u65e5\u671f", L"\u5220\u9664"};
             const COLORREF colors[]{RGB(37, 99, 168), RGB(122, 74, 166), RGB(154, 112, 42), RGB(176, 58, 74)};
@@ -631,11 +704,13 @@ void Paint(View& view, HDC dc) {
         RECT arrow = chevron;
         DrawTextW(dc, open ? L">" : L"<", -1, &arrow, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         if (done && label.right > label.left) {
-            RECT measured = label;
-            DrawTextW(dc, caption.c_str(), -1, &measured, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
             const int y = (label.top + label.bottom) / 2;
+            const int end = static_cast<int>(item.file.empty() ? title.right : fileText.right);
+            const int strike = end < static_cast<int>(label.right) ? end : static_cast<int>(label.right);
+            if (titleFont) SelectObject(dc, titleFont);
+            SetDCPenColor(dc, ink);
             MoveToEx(dc, label.left, y, nullptr);
-            LineTo(dc, std::min(label.right, measured.right), y);
+            LineTo(dc, strike > static_cast<int>(label.left) ? strike : static_cast<int>(label.left), y);
         }
     }
     RestoreDC(dc, saved);
@@ -950,6 +1025,8 @@ struct EditorState {
     std::wstring originalBody;
     bool checkbox = false;
     bool creating = false;
+    std::filesystem::path createFile;
+    std::wstring createParent;
     std::vector<ImagePreview> previews;
     std::vector<std::wstring> shownLinks;
     std::vector<std::filesystem::path> retiring;
@@ -1538,8 +1615,10 @@ INT_PTR CALLBACK VisualProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
             FillChoice(dialog, 4105, statuses, 4, L"TODO");
             FillChoice(dialog, 4107, priorities, 4, L"无优先级");
             const auto place = todo::ActivePlace(state->view->settings);
-            const auto file = state->view->org ? PlacePath(state->view->settings.orgFolder, place.file)
-                                               : std::filesystem::path();
+            const auto file = !state->createFile.empty() ? state->createFile
+                : state->view->org ? PlacePath(state->view->settings.orgFolder, place.file)
+                                   : std::filesystem::path();
+            const auto parent = state->createParent.empty() ? place.parent : state->createParent;
             std::wstring fileLabel = L"本机待办";
             if (state->view->org) {
                 std::error_code error;
@@ -1554,7 +1633,7 @@ INT_PTR CALLBACK VisualProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
                 const HWND parents = GetDlgItem(dialog, 4123);
                 FillParentChoices(parents, state->view->settings.orgFolder,
                     ChosenPlaceFile(dialog, 4125, state->view->settings.orgFolder));
-                SelectParent(parents, place.parent);
+                SelectParent(parents, parent);
             } else {
                 ShowWindow(GetDlgItem(dialog, 4122), SW_HIDE);
                 ShowWindow(GetDlgItem(dialog, 4123), SW_HIDE);
@@ -1785,6 +1864,20 @@ INT_PTR ShowDialog(View& view, const wchar_t* title, short width, short height,
                                                   resource, view.window, procedure, state);
     return DialogBoxIndirectParamW(GetModuleHandleW(nullptr), resource, view.window, procedure, state);
 }
+const todo::Item* SelectedItem(const View& view) {
+    if (view.selected < 0 || view.selected >= static_cast<int>(view.visible.size())) return nullptr;
+    const auto index = view.visible[static_cast<std::size_t>(view.selected)];
+    if (index >= view.items.size()) return nullptr;
+    return &view.items[index];
+}
+
+void PlaceUnderSelection(const View& view, EditorState& state) {
+    const auto* item = SelectedItem(view);
+    if (!item || item->path.empty() || item->checkbox || !item->anchor) return;
+    state.createFile = item->path;
+    state.createParent = todo::PlaceParentKey(item->level, item->text);
+}
+
 void ShowVisualEditor(View& view, int visual) {
     const bool creating = visual < 0;
     if (!creating && visual >= static_cast<int>(view.visible.size())) return;
@@ -1792,7 +1885,8 @@ void ShowVisualEditor(View& view, int visual) {
     EditorState state{};
     state.view = &view;
     state.creating = creating;
-    if (!creating) state.index = view.visible[static_cast<std::size_t>(visual)];
+    if (creating) PlaceUnderSelection(view, state);
+    else state.index = view.visible[static_cast<std::size_t>(visual)];
     const Field fields[]{
         {FieldKind::Label, 4100, L"修改常用 Org 字段；原有属性抽屉会保留。", 8, 6, 250, 10},
         {FieldKind::Label, 4101, L"", 8, 20, 250, 10},
@@ -1950,6 +2044,33 @@ void MoveItems(View& view, const std::vector<std::size_t>& indexes) {
 void MoveItem(View& view, int visual) {
     if (visual < 0 || visual >= static_cast<int>(view.visible.size())) return;
     MoveItems(view, {view.visible[static_cast<std::size_t>(visual)]});
+}
+
+void DropAsChild(View& view, int fromVisual, int ontoVisual) {
+    if (!view.org || fromVisual == ontoVisual) return;
+    if (fromVisual < 0 || ontoVisual < 0 || fromVisual >= static_cast<int>(view.visible.size()) ||
+        ontoVisual >= static_cast<int>(view.visible.size())) return;
+    const auto from = view.visible[static_cast<std::size_t>(fromVisual)];
+    const auto onto = view.visible[static_cast<std::size_t>(ontoVisual)];
+    if (from >= view.items.size() || onto >= view.items.size()) return;
+    const auto& child = view.items[from];
+    const auto& parent = view.items[onto];
+    if (parent.checkbox || !parent.anchor || parent.path.empty() || !child.anchor) {
+        Report(view, L"只能拖到标题上，成为它的子标题。");
+        return;
+    }
+    orgtasks::MoveTarget target;
+    target.file = parent.path;
+    target.after = parent.anchor;
+    target.asChild = true;
+    const auto result = orgtasks::Move(view.settings.orgFolder, child.anchor, target);
+    if (result == orgtasks::Result::Ok) {
+        view.opened.insert(todo::TreeKey(parent));
+        Reload(view);
+        Report(view, L"");
+        return;
+    }
+    Report(view, result == orgtasks::Result::Rejected ? L"不能拖到自己或它的子标题下。" : L"移动失败，原文已保留。");
 }
 
 struct ConfirmState { const wchar_t* prompt = nullptr; };
@@ -2468,6 +2589,14 @@ void ShowFilterMenu(View& view) {
 
 void LayoutChrome(View& view) {
     const Chrome chrome = ChromeOf(view);
+    const bool open = view.chromeOpen;
+    if (view.fold) {
+        SetWindowTextW(view.fold, open ? L"▴" : L"▾  展开");
+        MoveWindow(view.fold, chrome.fold.left, chrome.fold.top,
+            std::max(0L, chrome.fold.right - chrome.fold.left),
+            std::max(0L, chrome.fold.bottom - chrome.fold.top), TRUE);
+        ShowWindow(view.fold, SW_SHOWNA);
+    }
     const int height = chrome.buttons.bottom - chrome.buttons.top;
     const int gap = Scale(view, 4);
     std::array<HWND, 7> shownButtons{};
@@ -2475,7 +2604,7 @@ void LayoutChrome(View& view) {
     for (const HWND button : view.actions) {
         if (!button) continue;
         const int id = GetDlgCtrlID(button);
-        const bool show = id == newId || id == deleteId || id == multiId || id == filterId || view.org;
+        const bool show = open && (id == newId || id == deleteId || id == multiId || id == filterId || view.org);
         // SW_SHOW would activate the desktop-hosted fence and cover every fence.
         ShowWindow(button, show ? SW_SHOWNA : SW_HIDE);
         if (show && shown < static_cast<int>(shownButtons.size()))
@@ -2493,27 +2622,37 @@ void LayoutChrome(View& view) {
             std::max(0, static_cast<int>(chrome.buttons.right) - (index + 1) * (actionWidth + gap)),
             chrome.buttons.top, actionWidth, height, TRUE);
     if (view.search) {
-        const int pad = Scale(view, 2);
-        MoveWindow(view.search, chrome.search.left + pad, chrome.search.top + pad,
-            std::max(0L, chrome.search.right - chrome.search.left - pad * 2),
-            std::max(0L, chrome.search.bottom - chrome.search.top - pad * 2), TRUE);
-        if (view.host.font)
-            SendMessageW(view.search, WM_SETFONT, reinterpret_cast<WPARAM>(view.host.font), FALSE);
-        CenterFieldText(view.search);
+        ShowWindow(view.search, open ? SW_SHOWNA : SW_HIDE);
+        if (open) {
+            const int pad = Scale(view, 2);
+            MoveWindow(view.search, chrome.search.left + pad, chrome.search.top + pad,
+                std::max(0L, chrome.search.right - chrome.search.left - pad * 2),
+                std::max(0L, chrome.search.bottom - chrome.search.top - pad * 2), TRUE);
+            if (view.host.font)
+                SendMessageW(view.search, WM_SETFONT, reinterpret_cast<WPARAM>(view.host.font), FALSE);
+            CenterFieldText(view.search);
+        }
     }
     if (view.saveFilter) {
-        const bool show = chrome.save.right - chrome.save.left >= Scale(view, 48);
+        const bool show = open && chrome.save.right - chrome.save.left >= Scale(view, 48);
         ShowWindow(view.saveFilter, show ? SW_SHOWNA : SW_HIDE);
         if (show) MoveWindow(view.saveFilter, chrome.save.left, chrome.save.top,
             chrome.save.right - chrome.save.left, chrome.save.bottom - chrome.save.top, TRUE);
     }
     if (view.help) {
-        const bool show = chrome.help.right - chrome.help.left > 0;
+        const bool show = open && chrome.help.right - chrome.help.left > 0;
         ShowWindow(view.help, show ? SW_SHOWNA : SW_HIDE);
         if (show) MoveWindow(view.help, chrome.help.left, chrome.help.top,
             chrome.help.right - chrome.help.left, chrome.help.bottom - chrome.help.top, TRUE);
     }
     if (view.compose) {
+        ShowWindow(view.compose, open ? SW_SHOWNA : SW_HIDE);
+        if (!open) {
+            if (view.clear) ShowWindow(view.clear, SW_HIDE);
+            FollowTitlePopup(view);
+            InvalidateRect(view.window, nullptr, FALSE);
+            return;
+        }
         const int cardHeight = chrome.compose.bottom - chrome.compose.top;
         const int editHeight = std::min(std::max(1, cardHeight - Scale(view, 8)), TextHeight(view));
         const int editTop = chrome.compose.top + std::max(0, (cardHeight - editHeight) / 2);
@@ -2597,6 +2736,10 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
             0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(helpId)), nullptr, nullptr);
         SetWindowSubclass(view->help, ActionProc, 9, reinterpret_cast<DWORD_PTR>(view));
         SetWindowTheme(view->help, L"", L"");
+        view->fold = CreateWindowExW(0, L"BUTTON", L"▴", WS_CHILD | BS_OWNERDRAW,
+            0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(foldId)), nullptr, nullptr);
+        SetWindowSubclass(view->fold, ActionProc, 10, reinterpret_cast<DWORD_PTR>(view));
+        SetWindowTheme(view->fold, L"", L"");
         const std::array<std::pair<int, const wchar_t*>, 7> actionLabels{{
             {editId, L"编辑"}, {moveId, L"移动"}, {dateId, L"日期"}, {newId, L"新建"},
             {deleteId, L"删除"}, {multiId, L"多选"}, {filterId, L"筛选"}}};
@@ -2613,6 +2756,7 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
             SendMessageW(view->clear, WM_SETFONT, reinterpret_cast<WPARAM>(view->host.font), FALSE);
             SendMessageW(view->saveFilter, WM_SETFONT, reinterpret_cast<WPARAM>(view->host.font), FALSE);
             SendMessageW(view->help, WM_SETFONT, reinterpret_cast<WPARAM>(view->host.font), FALSE);
+            SendMessageW(view->fold, WM_SETFONT, reinterpret_cast<WPARAM>(view->host.font), FALSE);
             for (const auto button : view->actions)
                 SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(view->host.font), FALSE);
         }
@@ -2622,6 +2766,7 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
         if (view->host.fence)
             SetWindowSubclass(view->host.fence, FenceFollowProc, fenceFollowId, reinterpret_cast<DWORD_PTR>(view));
         Load(*view);
+        ReadChrome(*view);
         SendMessageW(view->search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(searchCue));
         SendMessageW(view->compose, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"输入标题，按 Enter 新建"));
         // The first size often arrives before these buttons are visible. Place them
@@ -2649,6 +2794,7 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
                      reinterpret_cast<const DRAWITEMSTRUCT*>(lParam)->CtlID == multiId ||
                      reinterpret_cast<const DRAWITEMSTRUCT*>(lParam)->CtlID == saveFilterId ||
                      reinterpret_cast<const DRAWITEMSTRUCT*>(lParam)->CtlID == helpId ||
+                     reinterpret_cast<const DRAWITEMSTRUCT*>(lParam)->CtlID == foldId ||
                      reinterpret_cast<const DRAWITEMSTRUCT*>(lParam)->CtlID == filterId)) {
             const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
             const int saved = SaveDC(item.hDC);
@@ -2678,7 +2824,10 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
             wchar_t label[32]{};
             GetWindowTextW(item.hwndItem, label, 32);
             RECT text = item.rcItem;
-            DrawTextW(item.hDC, label, -1, &text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            if (item.CtlID == foldId && !view->chromeOpen) text.left += Scale(*view, 10);
+            DrawTextW(item.hDC, label, -1, &text,
+                (item.CtlID == foldId && !view->chromeOpen ? DT_LEFT : DT_CENTER) |
+                DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             RestoreDC(item.hDC, saved);
             return TRUE;
         }
@@ -2712,6 +2861,13 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
         }
         if (LOWORD(wParam) == helpId) {
             ShowSearchHelp(*view);
+            return 0;
+        }
+        if (LOWORD(wParam) == foldId) {
+            if (view->titleHost) CloseTitleEdit(*view, true);
+            view->chromeOpen = !view->chromeOpen;
+            RememberChrome(*view);
+            LayoutChrome(*view);
             return 0;
         }
         if (LOWORD(wParam) == filterId) {
@@ -2809,7 +2965,10 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
             SelectOnly(*view, visual);
             view->press = visual;
             view->pressX = x;
+            view->pressY = y;
             view->sliding = false;
+            view->dragging = false;
+            view->dragOver = -1;
             SetCapture(window);
             InvalidateRect(window, nullptr, FALSE);
         }
@@ -2858,13 +3017,33 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_MOUSEMOVE:
         if (view && view->press >= 0 && (wParam & MK_LBUTTON)) {
-            const int moved = GET_X_LPARAM(lParam) - view->pressX;
-            if (moved <= -Scale(*view, 28)) {
+            const int movedX = GET_X_LPARAM(lParam) - view->pressX;
+            const int movedY = GET_Y_LPARAM(lParam) - view->pressY;
+            if (!view->dragging && !view->sliding && view->org && view->pressAction < 0 &&
+                std::abs(movedY) >= Scale(*view, 8) && std::abs(movedY) > std::abs(movedX)) {
+                view->dragging = true;
+                view->revealed = -1;
+            }
+            if (view->dragging) {
+                Collect(*view);
+                const RECT content = Content(*view);
+                const int y = GET_Y_LPARAM(lParam);
+                int over = -1;
+                if (y >= content.top) {
+                    const int visual = view->scroll + (y - content.top) / RowHeight(*view);
+                    if (visual >= 0 && visual < static_cast<int>(view->visible.size()) && visual != view->press)
+                        over = visual;
+                }
+                if (over != view->dragOver) {
+                    view->dragOver = over;
+                    InvalidateRect(window, nullptr, FALSE);
+                }
+            } else if (movedX <= -Scale(*view, 28)) {
                 view->revealed = view->press;
                 view->sliding = true;
                 view->pressAction = -1;
                 InvalidateRect(window, nullptr, FALSE);
-            } else if (moved >= Scale(*view, 28) && view->revealed == view->press) {
+            } else if (movedX >= Scale(*view, 28) && view->revealed == view->press) {
                 view->revealed = -1;
                 view->sliding = true;
                 view->pressAction = -1;
@@ -2875,11 +3054,25 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_LBUTTONUP:
         if (!view) return 0;
         if (GetCapture() == window) ReleaseCapture();
+        if (view->dragging) {
+            const int from = view->press;
+            const int onto = view->dragOver;
+            view->press = -1;
+            view->pressAction = -1;
+            view->sliding = false;
+            view->dragging = false;
+            view->dragOver = -1;
+            InvalidateRect(window, nullptr, FALSE);
+            if (onto >= 0) DropAsChild(*view, from, onto);
+            return 0;
+        }
         if (view->pressAction >= 0 && !view->sliding && view->press >= 0)
             RunSwipe(*view, view->press, view->pressAction);
         view->press = -1;
         view->pressAction = -1;
         view->sliding = false;
+        view->dragging = false;
+        view->dragOver = -1;
         return 0;
     case WM_MOUSEACTIVATE:
         if (view && OnDesktop(*view)) return MA_NOACTIVATE;
@@ -2918,6 +3111,8 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
             view->titleUndo.clear();
             if (title && title != window) DestroyWindow(title);
             if (view->buttonFont) DeleteObject(view->buttonFont);
+            if (view->titleFont) DeleteObject(view->titleFont);
+            if (view->fileFont) DeleteObject(view->fileFont);
             view->window = nullptr;
             delete view;
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);

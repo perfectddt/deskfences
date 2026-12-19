@@ -30,10 +30,14 @@ bool StartupEnabled() {
     DWORD bytes = 0;
     if (RegGetValueW(HKEY_CURRENT_USER, startupKey, startupValue, RRF_RT_REG_SZ, nullptr, nullptr, &bytes) != ERROR_SUCCESS ||
         bytes < sizeof(wchar_t) || bytes > 65536) return false;
-    std::wstring stored(bytes / sizeof(wchar_t), L'\0');
+    // The size query counts a spare null the read does not write. Leaving it in the
+    // string makes a value we just saved look different, and the switch snaps back off.
+    std::wstring stored(bytes / sizeof(wchar_t) + 1, L'\0');
+    DWORD capacity = static_cast<DWORD>(stored.size() * sizeof(wchar_t));
     if (RegGetValueW(HKEY_CURRENT_USER, startupKey, startupValue, RRF_RT_REG_SZ, nullptr,
-            stored.data(), &bytes) != ERROR_SUCCESS) return false;
-    if (!stored.empty() && stored.back() == L'\0') stored.pop_back();
+            stored.data(), &capacity) != ERROR_SUCCESS || capacity % sizeof(wchar_t)) return false;
+    stored.resize(capacity / sizeof(wchar_t));
+    while (!stored.empty() && stored.back() == L'\0') stored.pop_back();
     return stored == command;
 }
 

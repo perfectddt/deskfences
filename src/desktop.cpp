@@ -3,10 +3,8 @@
 #include <exdisp.h>
 #include <shlguid.h>
 #include <shlobj.h>
-#include <shobjidl.h>
-#include <commctrl.h>
-
 #include <algorithm>
+#include <shobjidl.h>
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -382,6 +380,70 @@ POINT IconGridSpacing() {
     if (spacing.x < 32) spacing.x = std::max(GetSystemMetrics(SM_CXICONSPACING), 75);
     if (spacing.y < 32) spacing.y = std::max(GetSystemMetrics(SM_CYICONSPACING), 75);
     return spacing;
+}
+
+int IconImageSize() {
+    int size = 0;
+    WithDesktopFolder([&](IFolderView2& folder) {
+        FOLDERVIEWMODE mode = FVM_AUTO;
+        int read = 0;
+        if (SUCCEEDED(folder.GetViewModeAndIconSize(&mode, &read)) && read > 0) size = read;
+        return true;
+    });
+    return size;
+}
+
+bool ShowDesktopContextMenu(std::vector<std::wstring>& paths, POINT point) {
+    if (paths.empty()) return false;
+    // WM_CONTEXTMENU carries the point in 16-bit halves. A coordinate that does not fit is left
+    // to the classic menu instead of opening one at the wrong place.
+    if (point.x < -32768 || point.x > 32767 || point.y < -32768 || point.y > 32767) return false;
+    const HWND list = FindIconList();
+    if (!list) return false;
+    // Each path is parsed on its own rather than looked up in the view's item list: an icon on
+    // a page that is not showing is still a desktop item, and one the view can select. A path
+    // that is not on the desktop does not parse against the desktop folder, and falls through
+    // to the classic menu.
+    struct Held {
+        std::vector<PIDLIST_ABSOLUTE> items;
+        ~Held() {
+            for (const auto item : items) CoTaskMemFree(item);
+        }
+    } held;
+    std::vector<PCUITEMID_CHILD> selected;
+    for (const auto& path : paths) {
+        PIDLIST_ABSOLUTE id = nullptr;
+        if (FAILED(SHParseDisplayName(path.c_str(), nullptr, &id, 0, nullptr)) || !id) return false;
+        held.items.push_back(id);
+        selected.push_back(ILFindLastID(id));
+    }
+    bool ready = false;
+    WithDesktopFolder([&](IFolderView2& folder) {
+        IShellView* view = nullptr;
+        if (FAILED(folder.QueryInterface(IID_PPV_ARGS(&view))) || !view) return false;
+        const auto flags = static_cast<SVSIF>(SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_FOCUSED);
+        HRESULT picked = view->SelectItem(selected.front(), flags);
+        for (std::size_t index = 1; index < selected.size() && SUCCEEDED(picked); ++index)
+            picked = view->SelectItem(selected[index], SVSI_SELECT);
+        view->Release();
+        if (FAILED(picked)) return false;
+        ready = true;
+        return true;
+    });
+    if (!ready) return false;
+    // The desktop's own window builds the menu Windows 11 shows; an IContextMenu queried from
+    // this process only gets the classic one. The view shows the menu of what it has selected,
+    // wherever the icons themselves are, and puts it at `point`. An icon a fence has hidden is
+    // not in the view's list: selecting it changes nothing, and the menu is the desktop's own.
+    // The call returns once that menu closes. Nothing else is done to the input state first:
+    // with this thread's input attached to Explorer's, or the desktop forced to the foreground,
+    // the view treats the message as synthetic and shows no menu at all.
+    MSG pending{};
+    while (PeekMessageW(&pending, nullptr, WM_RBUTTONUP, WM_RBUTTONUP, PM_REMOVE)) {}
+    while (PeekMessageW(&pending, nullptr, WM_CANCELMODE, WM_CANCELMODE, PM_REMOVE)) {}
+    const LPARAM packed = MAKELPARAM(static_cast<WORD>(point.x), static_cast<WORD>(point.y));
+    SendMessageW(list, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(list), packed);
+    return true;
 }
 
 void SnapIconsToGrid() {

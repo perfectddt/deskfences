@@ -130,7 +130,7 @@ std::wstring NameOf(IShellFolder& folder, PCUITEMID_CHILD child) {
 }
 }
 
-POINT SnapToGrid(POINT at, const RECT& work, int cellWidth, int cellHeight, POINT origin) {
+POINT SnapToGrid(POINT at, const RECT& work, int cellWidth, int cellHeight, POINT origin, POINT margin) {
     cellWidth = std::max(cellWidth, 32);
     cellHeight = std::max(cellHeight, 32);
     if (work.right - work.left < cellWidth || work.bottom - work.top < cellHeight) return at;
@@ -140,19 +140,31 @@ POINT SnapToGrid(POINT at, const RECT& work, int cellWidth, int cellHeight, POIN
     };
     POINT snapped{cell(at.x, origin.x, cellWidth), cell(at.y, origin.y, cellHeight)};
     const auto nudge = [](LONG value, LONG low, LONG high, int step) {
+        if (high < low) return low;
         if (value < low) value += ((low - value + step - 1) / step) * step;
         if (value > high) value -= ((value - high + step - 1) / step) * step;
-        return value;
+        return value < low ? low : value;
     };
-    snapped.x = nudge(snapped.x, work.left, work.right - 1, cellWidth);
-    snapped.y = nudge(snapped.y, work.top, work.bottom - 1, cellHeight);
+    // The glyph hangs below its grid point, and a little to its left. The last row and column
+    // that fit are the ones whose glyph clears the work area's edge: a grid point on the edge
+    // itself would leave the icon half behind the taskbar.
+    const LONG glyphX = std::max(cellWidth / 2, static_cast<int>(margin.x));
+    const LONG glyphY = std::max(cellHeight - std::max(cellHeight / 6, 8), 8);
+    snapped.x = nudge(snapped.x, work.left, work.right - (glyphX - margin.x), cellWidth);
+    snapped.y = nudge(snapped.y, work.top, work.bottom - glyphY, cellHeight);
+    // Stay on the grid when the grid point already clears the glyph. Only the column that
+    // lands on the screen edge slides in, and only by the overhang, not by a whole cell.
+    if (margin.x > 0 && snapped.x < work.left + margin.x)
+        snapped.x = std::min(work.left + margin.x, work.right - 1);
+    if (margin.y > 0 && snapped.y < work.top + margin.y)
+        snapped.y = std::min(work.top + margin.y, work.bottom - 1);
     return snapped;
 }
 
 ArrangeResult Arrange(std::vector<Assignment> saved, const std::vector<LiveIcon>& live,
     const std::map<std::uint64_t, std::uint32_t>& showing, const Screen& screen,
     const std::vector<std::wstring>& keepVisible, const std::vector<std::wstring>& parked,
-    bool revealAll) {
+    bool revealAll, bool keepMoved) {
     ArrangeResult result;
     result.assignments = std::move(saved);
     int slot = 0;
@@ -168,7 +180,9 @@ ArrangeResult Arrange(std::vector<Assignment> saved, const std::vector<LiveIcon>
             // Several icons snapped onto one cell are not a layout the user chose, and
             // neither is the spot the shell dragged a parked icon back to.
             const bool stray = on && Listed(parked, icon.id);
-            if ((stray || !on || Piled(live, icon.id, icon.at, keepVisible)) &&
+            // keepMoved is false while pages record the drop themselves. A spot the shell
+            // picked, including one it reached by shoving another icon, is not a new home.
+            if ((stray || !on || !keepMoved || Piled(live, icon.id, icon.at, keepVisible)) &&
                 !SameSpot(icon.at, found->home))
                 result.moves.push_back({icon.id, found->home});
             else if (on && !SameSpot(icon.at, found->home)) {
@@ -224,11 +238,19 @@ bool Separate(std::vector<Assignment>& saved, const std::vector<std::wstring>& k
                 return POINT{monitor.work.left + (index % columns) * cellWidth,
                     monitor.work.top + (index / columns) * cellHeight};
             };
+            // The same point only. Sharing a cell is how icons sit next to each other; splitting
+            // those is what shoves the one the user did not drag.
             std::vector<Assignment*> waiting;
+            std::vector<POINT> stacked;
             for (auto* item : pile) {
-                const int index = indexOf(item->home);
-                if (!used[static_cast<std::size_t>(index)]) used[static_cast<std::size_t>(index)] = true;
-                else waiting.push_back(item);
+                const bool covered = std::any_of(stacked.begin(), stacked.end(),
+                    [&](POINT spot) { return SameSpot(spot, item->home); });
+                if (covered) waiting.push_back(item);
+                else stacked.push_back(item->home);
+            }
+            for (auto* item : pile) {
+                if (std::find(waiting.begin(), waiting.end(), item) != waiting.end()) continue;
+                used[static_cast<std::size_t>(indexOf(item->home))] = true;
             }
             for (auto* item : waiting) {
                 const int start = indexOf(item->home);
@@ -247,6 +269,68 @@ bool Separate(std::vector<Assignment>& saved, const std::vector<std::wstring>& k
         }
     }
     return changed;
+}
+
+std::vector<Restored> SettleDrop(const std::vector<LiveIcon>& pressed,
+    const std::vector<LiveIcon>& dropped, const std::vector<LiveIcon>& now,
+    const std::vector<std::wstring>& keepVisible, const RECT& screen,
+    int cellWidth, int cellHeight, POINT origin) {
+    std::vector<Restored> back;
+    cellWidth = std::max(cellWidth, 32);
+    cellHeight = std::max(cellHeight, 32);
+    if (dropped.empty()) return back;
+    const auto droppedOne = [&](const std::wstring& id) {
+        return std::any_of(dropped.begin(), dropped.end(),
+            [&](const LiveIcon& icon) { return SameId(icon.id, id); });
+    };
+    const auto listed = [&](const std::wstring& id) {
+        return std::any_of(back.begin(), back.end(),
+            [&](const Restored& item) { return SameId(item.id, id); });
+    };
+    // The cell the shell would snap this point onto. Landing in the cell an icon already
+    // held is a drop on top of it, even when the pointer stopped a little short of its spot.
+    const auto cellOf = [&](POINT at) {
+        return SnapToGrid(at, {LONG_MIN / 4, LONG_MIN / 4, LONG_MAX / 4, LONG_MAX / 4},
+            cellWidth, cellHeight, origin);
+    };
+    const auto sameCell = [&](POINT left, POINT right) {
+        return SameSpot(cellOf(left), cellOf(right));
+    };
+    std::vector<POINT> claimed;
+    for (const auto& icon : dropped) {
+        if (icon.id.empty() || Listed(keepVisible, icon.id)) continue;
+        bool taken = false;
+        POINT home = icon.at;
+        bool known = false;
+        for (const auto& other : pressed) {
+            if (other.id.empty() || Listed(keepVisible, other.id) || !OnScreen(other.at, screen)) continue;
+            if (SameId(other.id, icon.id)) {
+                home = other.at;
+                known = true;
+                continue;
+            }
+            if (droppedOne(other.id) || !sameCell(other.at, icon.at)) continue;
+            taken = true;
+        }
+        if (!taken) {
+            for (const auto& spot : claimed) if (sameCell(spot, icon.at)) { taken = true; break; }
+        }
+        if (!taken) {
+            claimed.push_back(icon.at);
+            continue;
+        }
+        if (!known || SameSpot(home, icon.at)) continue;
+        back.push_back({icon.id, home});
+        claimed.push_back(home);
+    }
+    for (const auto& icon : now) {
+        if (icon.id.empty() || droppedOne(icon.id) || Listed(keepVisible, icon.id) || listed(icon.id)) continue;
+        const auto was = std::find_if(pressed.begin(), pressed.end(),
+            [&](const LiveIcon& item) { return SameId(item.id, icon.id); });
+        if (was == pressed.end() || !OnScreen(was->at, screen) || SameSpot(was->at, icon.at)) continue;
+        back.push_back({icon.id, was->at});
+    }
+    return back;
 }
 
 Taken Take(std::vector<Assignment>& saved, const std::vector<LiveIcon>& live,
@@ -338,6 +422,19 @@ bool Claim(std::vector<Assignment>& saved, const std::vector<LiveIcon>& icons,
         }
     }
     return changed;
+}
+
+bool ForgetMissing(std::vector<Assignment>& saved, const std::vector<LiveIcon>& live,
+    const std::vector<std::wstring>& keepVisible) {
+    // An icon the desktop no longer holds has no page to show on. Left in the list, it still
+    // takes its cell, and a real icon the user drops there is moved away from it.
+    const auto stillThere = [&](const Assignment& item) {
+        return Listed(keepVisible, item.id) ||
+            std::any_of(live.begin(), live.end(), [&](const LiveIcon& icon) { return SameId(icon.id, item.id); });
+    };
+    const auto before = saved.size();
+    std::erase_if(saved, [&](const Assignment& item) { return !stillThere(item); });
+    return saved.size() != before;
 }
 
 int PageEdge(POINT cursor, const RECT& work, std::span<const RECT> monitors, int margin) {
@@ -504,6 +601,84 @@ bool Moved(const Spots& spots, int parked) {
     return spots.arranged || spots.snapped || spots.offScreen != parked;
 }
 
+std::vector<Move> ClearOf(const std::vector<LiveIcon>& live, const std::vector<RECT>& covered,
+    const RECT& work, int cellWidth, int cellHeight, POINT origin, const POINT& margin,
+    const std::vector<std::wstring>& keepVisible, std::vector<POINT>& taken) {
+    std::vector<Move> moves;
+    if (work.right - work.left < cellWidth || work.bottom - work.top < cellHeight) return moves;
+    cellWidth = std::max(cellWidth, 32);
+    cellHeight = std::max(cellHeight, 32);
+    // The glyph is about this much of the cell, centred in it and hanging below the point.
+    const int glyphX = std::max(cellWidth / 2, static_cast<int>(margin.x));
+    const int glyphY = std::max(cellHeight - std::max(cellHeight / 6, 8), 8);
+    const auto glyph = [&](POINT at) {
+        return RECT{at.x - margin.x, at.y, at.x - margin.x + glyphX, at.y + glyphY};
+    };
+    const auto meets = [&](const RECT& a, const RECT& b) {
+        return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+    };
+    // A cell the glyph sticks out of is no better than a cell under a fence: the taskbar
+    // or the screen edge hides part of it.
+    const auto fits = [&](POINT at) {
+        const RECT box = glyph(at);
+        return box.left >= work.left && box.top >= work.top &&
+            box.right <= work.right && box.bottom <= work.bottom;
+    };
+    const auto blocked = [&](POINT at) {
+        if (!fits(at)) return true;
+        const RECT box = glyph(at);
+        for (const auto& rect : covered) if (meets(box, rect)) return true;
+        return false;
+    };
+    const auto occupied = [&](POINT cell) {
+        return std::any_of(taken.begin(), taken.end(), [&](POINT spot) { return SameSpot(spot, cell); });
+    };
+    const int columns = std::max((work.right - work.left) / cellWidth, 1L) + 2;
+    const int rows = std::max((work.bottom - work.top) / cellHeight, 1L) + 2;
+    // The first grid point inside the work area, counted from the grid's own origin.
+    const POINT first{origin.x + ((work.left - origin.x) / cellWidth) * cellWidth,
+        origin.y + ((work.top - origin.y) / cellHeight) * cellHeight};
+    for (const auto& icon : live) {
+        if (icon.id.empty() || Listed(keepVisible, icon.id) || !OnScreen(icon.at, work)) continue;
+        const POINT home = SnapToGrid(icon.at, work, cellWidth, cellHeight, origin, margin);
+        if (!blocked(home)) {
+            // An icon whose glyph already clears every fence and the work area's edge stays put.
+            // One the shell left hanging past that edge, on the last row behind the taskbar,
+            // is pulled up to the fitted cell.
+            if (!fits(icon.at)) moves.push_back({icon.id, home});
+            taken.push_back(home);
+            continue;
+        }
+        // Every cell of the work area by grid distance from this one; nearer first, and on the
+        // same distance the one further up and left.
+        std::vector<POINT> cells;
+        for (int row = 0; row < rows; ++row) {
+            for (int column = 0; column < columns; ++column) {
+                const POINT cell{first.x + column * cellWidth, first.y + row * cellHeight};
+                if (!fits(cell)) continue;
+                cells.push_back(cell);
+            }
+        }
+        std::sort(cells.begin(), cells.end(), [&](POINT left, POINT right) {
+            const auto distance = [&](POINT cell) {
+                return std::abs((cell.x - home.x) / cellWidth) + std::abs((cell.y - home.y) / cellHeight);
+            };
+            if (distance(left) != distance(right)) return distance(left) < distance(right);
+            return left.y != right.y ? left.y < right.y : left.x < right.x;
+        });
+        const auto found = std::find_if(cells.begin(), cells.end(), [&](POINT cell) {
+            return !blocked(cell) && !occupied(cell);
+        });
+        if (found == cells.end()) {
+            taken.push_back(home);
+            continue;
+        }
+        moves.push_back({icon.id, *found});
+        taken.push_back(*found);
+    }
+    return moves;
+}
+
 bool MoveTo(const std::vector<Move>& moves) {
     if (moves.empty()) return true;
     const HWND list = desktop::FindIconList();
@@ -541,8 +716,25 @@ bool MoveTo(const std::vector<Move>& moves) {
             pidls.push_back(icon->second);
             points.push_back(at);
         }
-        const bool moved = pidls.empty() || SUCCEEDED(folder.SelectAndPositionItems(
-            static_cast<UINT>(pidls.size()), pidls.data(), points.data(), SVSI_POSITIONITEM));
+        bool moved = pidls.empty();
+        if (!pidls.empty()) {
+            // One repaint for the whole batch. Without this the desktop draws each icon as it
+            // lands, so the page being hidden is on screen for a frame.
+            struct HoldRedraw {
+                IFolderView2& folder;
+                HWND list;
+                explicit HoldRedraw(IFolderView2& folder, HWND list) : folder(folder), list(list) {
+                    folder.SetRedraw(FALSE);
+                }
+                ~HoldRedraw() {
+                    folder.SetRedraw(TRUE);
+                    InvalidateRect(list, nullptr, FALSE);
+                    if (const HWND view = GetParent(list)) InvalidateRect(view, nullptr, FALSE);
+                }
+            } hold(folder, list);
+            moved = SUCCEEDED(folder.SelectAndPositionItems(
+                static_cast<UINT>(pidls.size()), pidls.data(), points.data(), SVSI_POSITIONITEM));
+        }
         for (const auto& icon : found) ILFree(icon.second);
         return moved;
     });

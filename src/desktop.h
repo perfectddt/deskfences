@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace desktop {
 HWND FindHost();
@@ -50,6 +51,12 @@ void SetIconSnap(bool enabled);
 // The shell's snap cell, in pixels. Not the smaller list-view spacing, which lands icons
 // halfway between the rows Windows draws.
 POINT IconGridSpacing();
+// The glyph size the desktop view is using, or 0 when it cannot be read. The glyph is centered
+// in the cell and drawn past the stored position, so a point on the screen edge is clipped.
+int IconImageSize();
+// The real Windows 11 menu for desktop icons under `point`, when every path is one of those
+// icons. Shift stays on the classic menu. Returns false when this click is not on those icons.
+bool ShowDesktopContextMenu(std::vector<std::wstring>& paths, POINT point);
 // Moves icons that are already placed onto the shell grid. The flag alone does not.
 void SnapIconsToGrid();
 
